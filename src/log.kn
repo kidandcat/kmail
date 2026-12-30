@@ -58,7 +58,7 @@
     (log_sanitize_reply (read s) (inout tmp))
     (log_push_json_escaped (inout out) (read tmp))))
 
-(fn log_event_reply
+(fn log_event_delivery
   (params
     (w level Str)
     (w event Str)
@@ -68,6 +68,7 @@
     (w status Str)
     (w code U32)
     (w ms U32)
+    (w tls_mode Str)
     (read reply (DynBuf U8)))
   (ret Unit)
   (body
@@ -92,6 +93,8 @@
       (then (buf_push_str (inout out) ",\"code\":") (buf_push_u32 (inout out) code)))
     (if (gt32 ms 0)
       (then (buf_push_str (inout out) ",\"ms\":") (buf_push_u32 (inout out) ms)))
+    (if (gt32 (str_len tls_mode) 0)
+      (then (buf_push_str (inout out) ",\"tls\":\"") (buf_push_str (inout out) tls_mode) (buf_push_str (inout out) "\"")))
     (if (gt32 (dbuf_len reply) 0)
       (then
         (let (1 clean) (dbuf_new U8 240))
@@ -102,7 +105,23 @@
             (buf_push_str (inout out) ",\"reply\":")
             (log_push_json_escaped (inout out) (read clean))))))
     (dbuf_push out 125)
-    (stdout_writeln_buf (read out))))
+    (stdout_writeln_buf (read out))
+    (stdout_flush)))
+
+(fn log_event_reply
+  (params
+    (w level Str)
+    (w event Str)
+    (read msg_id (DynBuf U8))
+    (read domain (DynBuf U8))
+    (read rcpt_domain (DynBuf U8))
+    (w status Str)
+    (w code U32)
+    (w ms U32)
+    (read reply (DynBuf U8)))
+  (ret Unit)
+  (body
+    (log_event_delivery level event (read msg_id) (read domain) (read rcpt_domain) status code ms "" (read reply))))
 
 (fn log_event
   (params
