@@ -412,6 +412,11 @@ def build_tar_gz(data_stage: Path, etc_dir: Path) -> bytes:
             dirs.sort()
             files.sort()
             rel_root = Path(root).relative_to(data_stage)
+            for dn in dirs:
+                dp = Path(root) / dn
+                if dp.is_symlink():
+                    continue
+                tf.add(dp, arcname=str(Path("data") / rel_root / dn), recursive=False)
             for fn in files:
                 fp = Path(root) / fn
                 if fp.is_symlink():
@@ -637,6 +642,9 @@ def _safe_extract_tar_gz(raw_tar: bytes, out_dir: Path) -> int:
                 with os.fdopen(fd, "wb") as f:
                     shutil.copyfileobj(src, f)
                 count += 1
+    if (out_root / "data" / "mail.db").is_file():
+        for sub in ("keys", "queue", "inbound", "att"):
+            (out_root / "data" / sub).mkdir(parents=True, exist_ok=True)
     return count
 
 
