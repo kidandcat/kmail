@@ -50,6 +50,7 @@
     (read store MailStore)
     (read from_domain (DynBuf U8))
     (read raw_msg (DynBuf U8))
+    (w include_ed25519 Bool)
     (inout signed_out (DynBuf U8)))
   (ret ResUnit)
   (body
@@ -65,7 +66,11 @@
       ((Ok rk)
         (defer (rsa_privkey_free rk))
         (try _ (dkim_sign_rsa (read raw_msg) (read from_domain) (read rsa_sel) (read rk) now (inout after_rsa)))))
-    ; Step 2: sign with Ed25519 (selector ed1) over the RSA-signed message so both verify cleanly
+    (if (notb include_ed25519)
+      (then
+        (buf_push_buf (inout signed_out) (read after_rsa))
+        (return OkUnit)))
+    ; Step 2: optional Ed25519 (selector ed1) over the RSA-signed message
     (let (1 ed_seed) (dbuf_new U8 32))
     (defer (dbuf_free ed_seed))
     (defer (secure_zero ed_seed))
@@ -114,6 +119,19 @@
     (if (eq32 tls_code 12) (then (return "TLSv1.2")))
     (return "none")))
 
+(fn deliv_tls_cipher_str (params (w cs U32)) (ret Str)
+  (body
+    (if (eq32 cs 4865) (then (return "TLS_AES_128_GCM_SHA256")))
+    (if (eq32 cs 4866) (then (return "TLS_AES_256_GCM_SHA384")))
+    (if (eq32 cs 4867) (then (return "TLS_CHACHA20_POLY1305_SHA256")))
+    (if (eq32 cs 0xC02B) (then (return "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256")))
+    (if (eq32 cs 0xC02F) (then (return "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")))
+    (if (eq32 cs 0xC02C) (then (return "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")))
+    (if (eq32 cs 0xC030) (then (return "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")))
+    (if (eq32 cs 0xCCA9) (then (return "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256")))
+    (if (eq32 cs 0xCCA8) (then (return "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256")))
+    (return "none")))
+
 (fn deliv_mark_delivered
   (params
     (inout store MailStore)
@@ -124,6 +142,7 @@
     (read rcpt_dom (DynBuf U8))
     (w ms U32)
     (w tls_code U32)
+    (w tls_cs U32)
     (read smtp_reply (DynBuf U8)))
   (ret Unit)
   (body
@@ -151,7 +170,7 @@
       (then
         (dbuf_push rep_line 32)
         (buf_push_buf (inout rep_line) (read smtp_reply))))
-    (log_event_delivery "info" "smtp_delivered" (read email_id) (read from_dom) (read rcpt_dom) "delivered" 250 ms (deliv_tls_mode_str tls_code) (read rep_line))))
+    (log_event_delivery "info" "smtp_delivered" (read email_id) (read from_dom) (read rcpt_dom) "delivered" 250 ms (deliv_tls_mode_str tls_code) (deliv_tls_cipher_str tls_cs) (read rep_line))))
 
 (fn deliv_mark_bounced
   (params
@@ -237,6 +256,8 @@
 (fn deliv_try_one_host
   (params
     (read cfg MailConfig)
+    (read email_id (DynBuf U8))
+    (read from_dom (DynBuf U8))
     (read target_ip (DynBuf U8))
     (read mx_host (DynBuf U8))
     (read ehlo_host (DynBuf U8))
@@ -245,11 +266,13 @@
     (read signed_msg (DynBuf U8))
     (inout code_out (DynBuf U32))
     (inout tls_out (DynBuf U32))
+    (inout cs_out (DynBuf U32))
     (inout diag_out (DynBuf U8)))
   (ret U32)
   (body
     (dbuf_clear code_out)
     (dbuf_clear tls_out)
+    (dbuf_clear cs_out)
     (dbuf_clear diag_out)
     (let (1 banner) (dbuf_new U8 512)) (defer (dbuf_free banner))
     (let (w lim) (SmtpLimits 512 512 1000 (get cfg max_msg_bytes) 100 10))
@@ -288,10 +311,14 @@
                         (smtp_conn_free conn_tls)
                         (return 0))))
                   ((Err _) (smtp_conn_free conn_tls) (buf_push_str (inout diag_out) "ehlo after starttls failed") (dbuf_push code_out 0) (return 0)))
-                (return (deliv_send_envelope conn_tls (read verp_from) (read rcpt_addr) (read signed_msg) (inout code_out) (inout tls_out) (inout diag_out))))
-              ((Err _)
+                (return (deliv_send_envelope conn_tls (read verp_from) (read rcpt_addr) (read signed_msg) (inout code_out) (inout tls_out) (inout cs_out) (inout diag_out))))
+              ((Err te)
                 (tls_client_config_free tcfg)
                 (dbuf_free tstatus)
+                ; Never silently downgrade to plaintext: emit warn event with error code
+                (let (1 fbm) (buf_from_str "STARTTLS failed; falling back to plaintext"))
+                (log_event_reply "warn" "smtp_starttls_fallback" (read email_id) (read from_dom) (read mx_host) "plaintext" (err_code_id te) 0 (read fbm))
+                (dbuf_free fbm)
                 ; STARTTLS failed: reconnect in plain per opportunistic policy
                 (let (1 banner2) (dbuf_new U8 512))
                 (match (smtp_client_connect (read target_ip) (get cfg smtp_outbound_port) (get cfg smtp_timeout_ms) lim (inout banner2))
@@ -299,9 +326,12 @@
                   ((Ok conn_plain)
                     (dbuf_free banner2)
                     (match (smtp_client_ehlo (inout conn_plain) (read ehlo_host) (inout reply))
-                      ((Ok _) (return (deliv_send_envelope conn_plain (read verp_from) (read rcpt_addr) (read signed_msg) (inout code_out) (inout tls_out) (inout diag_out))))
+                      ((Ok _) (return (deliv_send_envelope conn_plain (read verp_from) (read rcpt_addr) (read signed_msg) (inout code_out) (inout tls_out) (inout cs_out) (inout diag_out))))
                       ((Err _) (smtp_conn_free conn_plain) (buf_push_str (inout diag_out) "ehlo fallback failed") (dbuf_push code_out 0) (return 0)))))))))
-        (return (deliv_send_envelope conn0 (read verp_from) (read rcpt_addr) (read signed_msg) (inout code_out) (inout tls_out) (inout diag_out)))))))
+        (let (1 ntm) (buf_from_str "MX did not advertise STARTTLS; sending in plaintext"))
+        (log_event_reply "warn" "smtp_starttls_not_offered" (read email_id) (read from_dom) (read mx_host) "plaintext" 0 0 (read ntm))
+        (dbuf_free ntm)
+        (return (deliv_send_envelope conn0 (read verp_from) (read rcpt_addr) (read signed_msg) (inout code_out) (inout tls_out) (inout cs_out) (inout diag_out)))))))
 
 (fn deliv_send_envelope
   (params
@@ -311,18 +341,23 @@
     (read signed_msg (DynBuf U8))
     (inout code_out (DynBuf U32))
     (inout tls_out (DynBuf U32))
+    (inout cs_out (DynBuf U32))
     (inout diag_out (DynBuf U8)))
   (ret U32)
   (body
     (dbuf_clear tls_out)
+    (dbuf_clear cs_out)
     (if (get conn tls_active)
       (then
+        (dbuf_push cs_out (get conn tls_cs))
         (if (eq32 (get conn tls_version) 0x0304)
           (then (dbuf_push tls_out 13))
           (else (if (eq32 (get conn tls_version) 0x0303)
               (then (dbuf_push tls_out 12))
               (else (dbuf_push tls_out 0))))))
-      (else (dbuf_push tls_out 0)))
+      (else
+        (dbuf_push tls_out 0)
+        (dbuf_push cs_out 0)))
     (let (1 reply) (dbuf_new U8 512))
     (defer (dbuf_free reply))
     (match (smtp_client_mail_from (inout conn) (read verp_from) (get conn supports_8bitmime) (inout reply))
@@ -403,7 +438,7 @@
         (dbuf_free dm)
         (return))
       ((Ok raw_eml)
-        (let (w sr) (deliv_sign_dual_dkim (read store) (read from_dom) (read raw_eml) (inout signed_msg)))
+        (let (w sr) (deliv_sign_dual_dkim (read store) (read from_dom) (read raw_eml) (get cfg dkim_ed25519) (inout signed_msg)))
         (dbuf_free raw_eml)
         (if (notb (res_unit_is_ok sr))
           (then
@@ -478,7 +513,9 @@
     (let (1 last_diag) (dbuf_new U8 512)) (defer (dbuf_free last_diag))
     (let (1 code_b) (dbuf_new U32 1)) (defer (dbuf_free code_b))
     (let (1 tls_b) (dbuf_new U32 1)) (defer (dbuf_free tls_b))
+    (let (1 cs_b) (dbuf_new U32 1)) (defer (dbuf_free cs_b))
     (var last_tls_code U32 0)
+    (var last_tls_cs U32 0)
     (var last_code U32 0)
     (var final_outcome U32 0)
     (let (1 mx_host) (dbuf_new U8 256)) (defer (dbuf_free mx_host))
@@ -499,9 +536,10 @@
             (_))))
       (for (ai 0.. (dbuf_len ips4))
         (wh_format_ipv4 (dbuf_get ips4 ai) (inout ip_str))
-        (let (w oc) (deliv_try_one_host (read cfg) (read ip_str) (read mx_host) (read (field cfg hostname)) (read verp) (read rcpt_addr) (read signed_msg) (inout code_b) (inout tls_b) (inout last_diag)))
+        (let (w oc) (deliv_try_one_host (read cfg) (read email_id) (read from_dom) (read ip_str) (read mx_host) (read (field cfg hostname)) (read verp) (read rcpt_addr) (read signed_msg) (inout code_b) (inout tls_b) (inout cs_b) (inout last_diag)))
         (if (gt32 (dbuf_len code_b) 0) (then (assign last_code (dbuf_get code_b 0))))
         (if (gt32 (dbuf_len tls_b) 0) (then (assign last_tls_code (dbuf_get tls_b 0))))
+        (if (gt32 (dbuf_len cs_b) 0) (then (assign last_tls_cs (dbuf_get cs_b 0))))
         (assign final_outcome oc)
         (if (ne32 oc 0) (then (break))))
       (if (ne32 final_outcome 0) (then (break)))
@@ -513,9 +551,10 @@
               (for (a6 0.. (dbuf_len ips6))
                 (dbuf_clear ip_str)
                 (net_ipv6_format (dbuf_get ips6 a6) (inout ip_str))
-                (let (w oc6) (deliv_try_one_host (read cfg) (read ip_str) (read mx_host) (read (field cfg hostname)) (read verp) (read rcpt_addr) (read signed_msg) (inout code_b) (inout tls_b) (inout last_diag)))
+                (let (w oc6) (deliv_try_one_host (read cfg) (read email_id) (read from_dom) (read ip_str) (read mx_host) (read (field cfg hostname)) (read verp) (read rcpt_addr) (read signed_msg) (inout code_b) (inout tls_b) (inout cs_b) (inout last_diag)))
                 (if (gt32 (dbuf_len code_b) 0) (then (assign last_code (dbuf_get code_b 0))))
                 (if (gt32 (dbuf_len tls_b) 0) (then (assign last_tls_code (dbuf_get tls_b 0))))
+                (if (gt32 (dbuf_len cs_b) 0) (then (assign last_tls_cs (dbuf_get cs_b 0))))
                 (assign final_outcome oc6)
                 (if (ne32 oc6 0) (then (break)))))
             (_))))
@@ -524,7 +563,7 @@
     (let (w elapsed_ms) (km_u64_to_u32_sat (sub64 (time_mono_ms) t0)))
     (if (eq32 final_outcome 1)
       (then
-        (deliv_mark_delivered (inout store) (read item_id) (read email_id) (read from_dom) (read rcpt_addr) (read rcpt_dom) elapsed_ms last_tls_code (read last_diag))
+        (deliv_mark_delivered (inout store) (read item_id) (read email_id) (read from_dom) (read rcpt_addr) (read rcpt_dom) elapsed_ms last_tls_code last_tls_cs (read last_diag))
         (return)))
     (if (eq32 final_outcome 2)
       (then

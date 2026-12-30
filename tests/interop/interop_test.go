@@ -483,7 +483,7 @@ func startSMTPSink(t *testing.T, cert tls.Certificate) *smtpSink {
 	s := &smtpSink{
 		ln:       ln,
 		port:     ln.Addr().(*net.TCPAddr).Port,
-		tlsCfg:   &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		tlsCfg:   &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12, ClientAuth: tls.RequestClientCert},
 		rejectTo: map[string]string{},
 	}
 	go func() {
@@ -777,6 +777,7 @@ func TestBidirectionalInterop(t *testing.T) {
 		"--dns-server", "127.0.0.1",
 		"--dns-port", strconv.Itoa(dnsSrv.port),
 		"--allow-loopback-webhooks",
+		"--dkim-ed25519=true",
 		"--delivery-interval-ms", "200",
 	)
 	srvCmd.Stdout = logFile
@@ -1409,8 +1410,11 @@ func TestBidirectionalInterop(t *testing.T) {
 	srvCmd.Process = nil
 	logsBytes, _ := os.ReadFile(logPath)
 	logs := string(logsBytes)
-	if !strings.Contains(logs, `"event":"smtp_delivered"`) || !strings.Contains(logs, `"reply":"250 `) || !strings.Contains(logs, `"tls":"TLSv1.`) {
-		t.Fatalf("expected smtp_delivered log entry with literal 250 SMTP reply, got:\n%s", logs)
+	if !strings.Contains(logs, `"event":"smtp_delivered"`) || !strings.Contains(logs, `"reply":"250 `) || !strings.Contains(logs, `"tls":"TLSv1.3"`) || !strings.Contains(logs, `"cipher":"TLS_AES_`) {
+		t.Fatalf("expected smtp_delivered with TLSv1.3 cipher + reply, got:\n%s", logs)
+	}
+	if strings.Contains(logs, `"event":"smtp_starttls_fallback"`) {
+		t.Fatalf("unexpected smtp_starttls_fallback in happy path:\n%s", logs)
 	}
 	for _, secret := range []string{"849201", "XYZZY_999111", "re_km_", "whsec_", fullKeyObj.APIKey, whObj.Secret} {
 		if strings.Contains(logs, secret) {
@@ -1463,4 +1467,208 @@ func waitFor(t *testing.T, timeout time.Duration, fn func() bool, label string) 
 		time.Sleep(150 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", label)
+}
+
+
+func TestStarttlsFallbackWarningAndDefaultRsaOnly(t *testing.T) {
+	bin := os.Getenv("KM_BIN")
+	if bin == "" {
+		bin = filepath.Join("..", "..", "build", "kernite-mail")
+	}
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	runCLI := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cli %v failed: %v\n%s", args, err, string(out))
+		}
+		return string(out)
+	}
+	runCLI("domain", "add", "example.org", "--data-dir", dataDir)
+	var keyObj struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal([]byte(runCLI("key", "create", "fb", "send_only", "example.org", "60", "--data-dir", dataDir)), &keyObj); err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sinkPort := ln.Addr().(*net.TCPAddr).Port
+	var mu sync.Mutex
+	connCount := 0
+	rawMsg := ""
+	done := make(chan struct{}, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			connCount++
+			num := connCount
+			mu.Unlock()
+			go func(conn net.Conn, attempt int) {
+				defer conn.Close()
+				rw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+				wl := func(s string) { _, _ = rw.WriteString(s + "\r\n"); _ = rw.Flush() }
+				wl("220 mx.fb.test ESMTP")
+				var dataBuf strings.Builder
+				inData := false
+				for {
+					line, err := rw.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if inData {
+						if line == ".\r\n" || line == ".\n" {
+							mu.Lock()
+							rawMsg = dataBuf.String()
+							mu.Unlock()
+							wl("250 2.0.0 OK plain")
+							inData = false
+							select {
+							case done <- struct{}{}:
+							default:
+							}
+							continue
+						}
+						dataBuf.WriteString(line)
+						continue
+					}
+					up := strings.ToUpper(strings.TrimRight(line, "\r\n"))
+					switch {
+					case strings.HasPrefix(up, "EHLO "):
+						wl("250-mx.fb.test")
+						if attempt == 1 {
+							wl("250-STARTTLS")
+						}
+						wl("250 8BITMIME")
+					case up == "STARTTLS":
+						wl("220 2.0.0 Ready to start TLS")
+						_, _ = rw.WriteString("NOTTLS_CORRUPT\r\n")
+						_ = rw.Flush()
+						return
+					case strings.HasPrefix(up, "MAIL FROM:"):
+						wl("250 2.1.0 OK")
+					case strings.HasPrefix(up, "RCPT TO:"):
+						wl("250 2.1.5 OK")
+					case up == "DATA":
+						wl("354 End data")
+						inData = true
+					case up == "QUIT":
+						wl("221 Bye")
+						return
+					default:
+						wl("250 OK")
+					}
+				}
+			}(c, num)
+		}
+	}()
+
+	dnsSrv := startMockDNS(t)
+	dnsSrv.mu.Lock()
+	dnsSrv.mx["fb.test"] = []string{"mx.fb.test"}
+	dnsSrv.a["mx.fb.test"] = net.ParseIP("127.0.0.1")
+	dnsSrv.mu.Unlock()
+
+	httpPort := freeTCPPort(t)
+	smtpPort := freeTCPPort(t)
+	logPath := filepath.Join(tmp, "fb.log")
+	logFile, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	srv := exec.Command(bin, "serve",
+		"--data-dir", dataDir,
+		"--hostname", "mail.example.com",
+		"--server-ipv4", "127.0.0.1",
+		"--http-bind", "127.0.0.1",
+		"--http-port", strconv.Itoa(httpPort),
+		"--smtp-bind", "127.0.0.1",
+		"--smtp-port", strconv.Itoa(smtpPort),
+		"--smtp-outbound-port", strconv.Itoa(sinkPort),
+		"--dns-server", "127.0.0.1",
+		"--dns-port", strconv.Itoa(dnsSrv.port),
+		"--delivery-interval-ms", "150",
+	)
+	srv.Stdout = logFile
+	srv.Stderr = logFile
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if srv.Process != nil && srv.Process.Pid > 1 {
+			_ = srv.Process.Signal(syscall.SIGTERM)
+			_, _ = srv.Process.Wait()
+		}
+	}()
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
+	ready := false
+	for i := 0; i < 40; i++ {
+		if resp, err := http.Get(base + "/health"); err == nil && resp.StatusCode == 200 {
+			_ = resp.Body.Close()
+			ready = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("fallback test server did not become ready")
+	}
+	body := `{"from":"noreply@example.org","to":["u@fb.test"],"subject":"Fallback check","text":"hello"}`
+	req, _ := http.NewRequest("POST", base+"/emails", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+keyObj.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("expected 200 from /emails, got %d", resp.StatusCode)
+	}
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for fallback delivery")
+	}
+	time.Sleep(250 * time.Millisecond)
+	_ = srv.Process.Signal(syscall.SIGTERM)
+	_, _ = srv.Process.Wait()
+	srv.Process = nil
+
+	mu.Lock()
+	gotRaw := rawMsg
+	mu.Unlock()
+	if strings.Count(strings.ToLower(gotRaw), "\r\ndkim-signature:")+boolInt(strings.HasPrefix(strings.ToLower(gotRaw), "dkim-signature:")) != 1 {
+		t.Fatalf("expected exactly 1 DKIM-Signature (rsa1 only by default), got:\n%s", gotRaw)
+	}
+	if !strings.Contains(gotRaw, "s=rsa1;") || strings.Contains(gotRaw, "s=ed1;") {
+		t.Fatalf("expected default signing to emit s=rsa1 only, got:\n%s", gotRaw)
+	}
+	logsBytes, _ := os.ReadFile(logPath)
+	logs := string(logsBytes)
+	if !strings.Contains(logs, `"level":"warn"`) || !strings.Contains(logs, `"event":"smtp_starttls_fallback"`) {
+		t.Fatalf("expected smtp_starttls_fallback warn event, got:\n%s", logs)
+	}
+	if !strings.Contains(logs, `"tls":"none","cipher":"none"`) {
+		t.Fatalf("expected tls=none and cipher=none on plaintext fallback delivery, got:\n%s", logs)
+	}
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

@@ -69,6 +69,7 @@
     (w code U32)
     (w ms U32)
     (w tls_mode Str)
+    (w cipher_str Str)
     (read reply (DynBuf U8)))
   (ret Unit)
   (body
@@ -95,6 +96,8 @@
       (then (buf_push_str (inout out) ",\"ms\":") (buf_push_u32 (inout out) ms)))
     (if (gt32 (str_len tls_mode) 0)
       (then (buf_push_str (inout out) ",\"tls\":\"") (buf_push_str (inout out) tls_mode) (buf_push_str (inout out) "\"")))
+    (if (gt32 (str_len cipher_str) 0)
+      (then (buf_push_str (inout out) ",\"cipher\":\"") (buf_push_str (inout out) cipher_str) (buf_push_str (inout out) "\"")))
     (if (gt32 (dbuf_len reply) 0)
       (then
         (let (1 clean) (dbuf_new U8 240))
@@ -121,7 +124,7 @@
     (read reply (DynBuf U8)))
   (ret Unit)
   (body
-    (log_event_delivery level event (read msg_id) (read domain) (read rcpt_domain) status code ms "" (read reply))))
+    (log_event_delivery level event (read msg_id) (read domain) (read rcpt_domain) status code ms "" "" (read reply))))
 
 (fn log_event
   (params
