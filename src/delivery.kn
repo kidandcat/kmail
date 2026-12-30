@@ -116,7 +116,8 @@
     (read from_dom (DynBuf U8))
     (read rcpt_addr (DynBuf U8))
     (read rcpt_dom (DynBuf U8))
-    (w ms U32))
+    (w ms U32)
+    (read smtp_reply (DynBuf U8)))
   (ret Unit)
   (body
     (let (1 sql) (dbuf_new U8 512))
@@ -137,7 +138,13 @@
     (wh_build_delivered_json (read email_id) (read fa) (read rcpt_addr) (read su) (inout wh))
     (wh_enqueue_event (inout store) "email.delivered" (read wh))
     (secure_zero su)
-    (log_event "info" "smtp_delivered" (read email_id) (read from_dom) (read rcpt_dom) "delivered" 250 ms)))
+    (let (1 rep_line) (dbuf_new U8 260)) (defer (dbuf_free rep_line))
+    (buf_push_str (inout rep_line) "250")
+    (if (gt32 (dbuf_len smtp_reply) 0)
+      (then
+        (dbuf_push rep_line 32)
+        (buf_push_buf (inout rep_line) (read smtp_reply))))
+    (log_event_reply "info" "smtp_delivered" (read email_id) (read from_dom) (read rcpt_dom) "delivered" 250 ms (read rep_line))))
 
 (fn deliv_mark_bounced
   (params
@@ -179,7 +186,7 @@
     (let (1 wh) (dbuf_new U8 1024)) (defer (dbuf_free wh))
     (wh_build_bounced_json (read email_id) (read fa) (read rcpt_addr) btype bsub (read diag) (inout wh))
     (wh_enqueue_event (inout store) "email.bounced" (read wh))
-    (log_event "warn" "smtp_bounced" (read email_id) (read from_dom) (read rcpt_dom) status_str smtp_code 0)))
+    (log_event_reply "warn" "smtp_bounced" (read email_id) (read from_dom) (read rcpt_dom) status_str smtp_code 0 (read diag))))
 
 (fn deliv_mark_retry
   (params
@@ -217,7 +224,7 @@
     (km_sql_push_quoted (inout sql) (read item_id))
     (let (w _u) (storage_exec_buf_ok (inout (field store db)) (read sql)))
     (set! (field store counters) outbound_retried_total (add64 (get (field store counters) outbound_retried_total) 1))
-    (log_event "info" "smtp_retry" (read email_id) (read from_dom) (read rcpt_dom) "queued" smtp_code 0)))
+    (log_event_reply "info" "smtp_retry" (read email_id) (read from_dom) (read rcpt_dom) "queued" smtp_code 0 (read err_msg))))
 
 ; Outcome codes: 0=retry(4xx/net), 1=delivered(2xx), 2=perm_bounce(5xx)
 (fn deliv_try_one_host
@@ -494,7 +501,7 @@
     (let (w elapsed_ms) (km_u64_to_u32_sat (sub64 (time_mono_ms) t0)))
     (if (eq32 final_outcome 1)
       (then
-        (deliv_mark_delivered (inout store) (read item_id) (read email_id) (read from_dom) (read rcpt_addr) (read rcpt_dom) elapsed_ms)
+        (deliv_mark_delivered (inout store) (read item_id) (read email_id) (read from_dom) (read rcpt_addr) (read rcpt_dom) elapsed_ms (read last_diag))
         (return)))
     (if (eq32 final_outcome 2)
       (then

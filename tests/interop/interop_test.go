@@ -1409,6 +1409,9 @@ func TestBidirectionalInterop(t *testing.T) {
 	srvCmd.Process = nil
 	logsBytes, _ := os.ReadFile(logPath)
 	logs := string(logsBytes)
+	if !strings.Contains(logs, `"event":"smtp_delivered"`) || !strings.Contains(logs, `"reply":"250 `) {
+		t.Fatalf("expected smtp_delivered log entry with literal 250 SMTP reply, got:\n%s", logs)
+	}
 	for _, secret := range []string{"849201", "XYZZY_999111", "re_km_", "whsec_", fullKeyObj.APIKey, whObj.Secret} {
 		if strings.Contains(logs, secret) {
 			t.Fatalf("LOG PRIVACY VIOLATION: found %q in structured logs:\n%s", secret, logs)

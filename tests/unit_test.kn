@@ -216,5 +216,16 @@
         (auth_info_free ai) (dbuf_free hdr) (dbuf_free kid) (dbuf_free raw_k) (dbuf_free kscope) (dbuf_free kname) (dbuf_free dom)
         (storage_close store)))
 
+    ; 8. SMTP reply sanitizer for structured logs (strip CRLF, fold internal breaks, JSON-escape, cap 240B)
+    (let (1 rep_in) (buf_from_str "250 2.0.0 OK\r\n\"quoted\" line\r\n")) (defer (dbuf_free rep_in))
+    (let (1 rep_out) (dbuf_new U8 300)) (defer (dbuf_free rep_out))
+    (log_push_reply_sanitized (inout rep_out) (read rep_in))
+    (if (notb (buf_eq_str (read rep_out) "\"250 2.0.0 OK \\\"quoted\\\" line\"")) (then (return (fail 78))))
+    (let (1 rep_long) (dbuf_new U8 320)) (defer (dbuf_free rep_long))
+    (for (li 0..300) (dbuf_push rep_long 'x'))
+    (dbuf_clear rep_out)
+    (log_push_reply_sanitized (inout rep_out) (read rep_long))
+    (if (ne32 (dbuf_len rep_out) 242) (then (return (fail 79))))
+
     (stdout_writeln_str "km_unit_test_ok")
     (return 0)))
