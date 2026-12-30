@@ -1,0 +1,232 @@
+; API key authentication, scope/domain enforcement, per-key rate limiting,
+; and HMAC-SHA256 expiring signed download URLs for inbound attachments.
+
+(import "std/result.kn")
+(import "std/str.kn")
+(import "std/map.kn")
+(import "std/time.kn")
+(import "std/crypto.kn")
+(import "std/db.kn")
+(import "util.kn")
+(import "storage.kn")
+
+(struct AuthInfo linear
+  (valid Bool)
+  (key_id (DynBuf U8))
+  (scope (DynBuf U8))
+  (domain (DynBuf U8))
+  (rpm U32))
+
+(fn auth_info_invalid (params) (ret AuthInfo)
+  (body
+    (return (AuthInfo false (dbuf_new U8 0) (dbuf_new U8 0) (dbuf_new U8 0) 0))))
+
+(fn auth_info_free (params (1 a AuthInfo)) (ret Unit)
+  (body
+    (unpack a (_v kid sc dom _rpm))
+    (dbuf_free dom)
+    (dbuf_free sc)
+    (dbuf_free kid)))
+
+(fn auth_is_full_access (params (read a AuthInfo)) (ret Bool)
+  (body
+    (return (buf_eq_str (read (field a scope)) "full_access"))))
+
+(fn auth_domain_allowed (params (read a AuthInfo) (read from_domain (DynBuf U8))) (ret Bool)
+  (body
+    (if (eq32 (dbuf_len (field a domain)) 0) (then (return true)))
+    (let (1 lo) (dbuf_new U8 256))
+    (defer (dbuf_free lo))
+    (if (notb (km_normalize_domain (read from_domain) (inout lo))) (then (return false)))
+    (return (buf_eq (read (field a domain)) (read lo)))))
+
+; Parses Authorization header "Bearer re_km_<id>_<secret>" and verifies in
+; constant time against the stored salted iterated SHA-256 hash.
+(fn auth_verify_bearer (params (inout store MailStore) (read auth_hdr (DynBuf U8))) (ret AuthInfo)
+  (body
+    (let (w n) (dbuf_len auth_hdr))
+    (if (lt32 n 14) (then (return (auth_info_invalid))))
+    ; Case-insensitive "Bearer "
+    (let (1 pfx) (dbuf_new U8 7))
+    (defer (dbuf_free pfx))
+    (buf_push_span (inout pfx) (read auth_hdr) (StrSpan 0 7))
+    (if (notb (km_buf_eq_ci_str (read pfx) "Bearer ")) (then (return (auth_info_invalid))))
+    (let (1 tok) (dbuf_new U8 128))
+    (defer (dbuf_free tok))
+    (defer (secure_zero tok))
+    (buf_push_span (inout tok) (read auth_hdr) (StrSpan 7 (sub32 n 7)))
+    (let (w tsp) (buf_trim_span (read tok) (StrSpan 0 (dbuf_len tok))))
+    (let (1 ttrim) (dbuf_new U8 128))
+    (defer (dbuf_free ttrim))
+    (defer (secure_zero ttrim))
+    (buf_push_span (inout ttrim) (read tok) tsp)
+    (if (notb (buf_starts_with_str (read ttrim) "re_km_")) (then (return (auth_info_invalid))))
+    (let (w us_opt) (buf_find_byte (read ttrim) '_' 6))
+    (if (notb (opt_u32_is_some us_opt)) (then (return (auth_info_invalid))))
+    (let (w us_pos) (opt_u32_unwrap_or us_opt 0))
+    (if (le32 us_pos 6) (then (return (auth_info_invalid))))
+    (let (w tlen) (dbuf_len ttrim))
+    (if (le32 tlen (add32 us_pos 1)) (then (return (auth_info_invalid))))
+    (let (1 kid) (dbuf_new U8 64))
+    (defer (dbuf_free kid))
+    (buf_push_span (inout kid) (read ttrim) (StrSpan 6 (sub32 us_pos 6)))
+    (if (notb (km_is_safe_id (read kid))) (then (return (auth_info_invalid))))
+    (let (1 sec) (dbuf_new U8 128))
+    (defer (dbuf_free sec))
+    (defer (secure_zero sec))
+    (buf_push_span (inout sec) (read ttrim) (StrSpan (add32 us_pos 1) (sub32 (sub32 tlen us_pos) 1)))
+    (let (1 sql) (dbuf_new U8 256))
+    (defer (dbuf_free sql))
+    (buf_push_str (inout sql) "SELECT salt_hex, hash_hex, scope, domain, rpm, revoked FROM api_keys WHERE id = ")
+    (km_sql_push_quoted (inout sql) (read kid))
+    (match (db_exec_buf (inout (field store db)) (read sql))
+      ((Err _) (return (auth_info_invalid)))
+      ((Ok r)
+        (if (eq32 (db_result_row_count (read r)) 0)
+          (then (db_result_free r) (return (auth_info_invalid))))
+        (let (1 salt) (dbuf_new U8 64))
+        (defer (dbuf_free salt))
+        (let (1 exp_hash) (dbuf_new U8 128))
+        (defer (dbuf_free exp_hash))
+        (let (1 scope) (dbuf_new U8 32))
+        (defer (dbuf_free scope))
+        (let (1 dom) (dbuf_new U8 256))
+        (defer (dbuf_free dom))
+        (let (w _s0) (db_result_cell_text_push (read r) 0 0 (inout salt)))
+        (let (w _s1) (db_result_cell_text_push (read r) 0 1 (inout exp_hash)))
+        (let (w _s2) (db_result_cell_text_push (read r) 0 2 (inout scope)))
+        (let (w _s3) (db_result_cell_text_push (read r) 0 3 (inout dom)))
+        (let (w rpm) (opt_u32_unwrap_or (db_result_cell_u32 (read r) 0 4) 60))
+        (let (w revoked) (opt_u32_unwrap_or (db_result_cell_u32 (read r) 0 5) 1))
+        (db_result_free r)
+        (if (ne32 revoked 0) (then (return (auth_info_invalid))))
+        (let (1 got_hash) (dbuf_new U8 128))
+        (defer (dbuf_free got_hash))
+        (storage_hash_secret (read salt) (read sec) (inout got_hash))
+        (if (notb (crypto_ct_eq (read got_hash) (read exp_hash)))
+          (then (return (auth_info_invalid))))
+        (return (AuthInfo true (buf_clone (read kid)) (buf_clone (read scope)) (buf_clone (read dom)) rpm))))))
+
+; ---- Per-Key Fixed-Window Rate Limiter (1-minute window) -------------------
+
+(struct RateLimiter linear
+  (win_map StrMap)
+  (cnt_map StrMap))
+
+(fn rate_limiter_new (params) (ret RateLimiter)
+  (body (return (RateLimiter (strmap_new) (strmap_new)))))
+
+(fn rate_limiter_free (params (1 rl RateLimiter)) (ret Unit)
+  (body
+    (unpack rl (wm cm))
+    (strmap_free cm)
+    (strmap_free wm)))
+
+; Returns true if allowed, setting remaining_out[0] and reset_sec_out[0].
+(fn rate_limiter_check
+  (params
+    (inout rl RateLimiter)
+    (read key_id (DynBuf U8))
+    (w limit_rpm U32)
+    (w now_sec U32)
+    (inout remaining_out (DynBuf U32))
+    (inout reset_out (DynBuf U32)))
+  (ret Bool)
+  (body
+    (dbuf_clear remaining_out)
+    (dbuf_clear reset_out)
+    (if (eq32 limit_rpm 0)
+      (then (dbuf_push remaining_out 999999) (dbuf_push reset_out 60) (return true)))
+    (let (w cur_win) (div32 now_sec 60))
+    (let (w reset_sec) (sub32 60 (mod32 now_sec 60)))
+    (var win_v U32 0)
+    (var has_w Bool false)
+    (match (strmap_get_buf (read (field rl win_map)) (read key_id))
+      ((Some v) (assign win_v v) (assign has_w true))
+      (None))
+    (var cnt U32 0)
+    (if (andb has_w (eq32 win_v cur_win))
+      (then
+        (assign cnt (opt_u32_unwrap_or (strmap_get_buf (read (field rl cnt_map)) (read key_id)) 0))))
+    (if (ge32 cnt limit_rpm)
+      (then
+        (dbuf_push remaining_out 0)
+        (dbuf_push reset_out reset_sec)
+        (return false)))
+    (let (w next_cnt) (add32 cnt 1))
+    (let (w _sw) (strmap_set_buf (inout (field rl win_map)) (read key_id) cur_win))
+    (let (w _sc) (strmap_set_buf (inout (field rl cnt_map)) (read key_id) next_cnt))
+    (dbuf_push remaining_out (sub32 limit_rpm next_cnt))
+    (dbuf_push reset_out reset_sec)
+    (return true)))
+
+; ---- HMAC-SHA256 Signed Attachment Download URLs ---------------------------
+
+(fn auth_sign_download_hex
+  (params
+    (read hkey (DynBuf U8))
+    (read att_id (DynBuf U8))
+    (w expires_sec U32)
+    (inout sig_hex_out (DynBuf U8)))
+  (ret Unit)
+  (body
+    (dbuf_clear sig_hex_out)
+    (let (1 msg) (dbuf_new U8 128))
+    (defer (dbuf_free msg))
+    (buf_push_buf (inout msg) (read att_id))
+    (dbuf_push msg '.')
+    (buf_push_u32 (inout msg) expires_sec)
+    (let (w dg) (hmac_sha256_buf (read hkey) (read msg)))
+    (let (1 raw) (dbuf_new U8 32))
+    (defer (dbuf_free raw))
+    (sha256_digest_to_bytes dg (inout raw))
+    (crypto_hex_encode (read raw) (inout sig_hex_out))))
+
+(fn auth_build_download_url
+  (params
+    (read public_base_url (DynBuf U8))
+    (read hkey (DynBuf U8))
+    (read att_id (DynBuf U8))
+    (w now_sec U32)
+    (w ttl_sec U32)
+    (inout url_out (DynBuf U8)))
+  (ret Unit)
+  (body
+    (dbuf_clear url_out)
+    (let (w exp) (add32 now_sec ttl_sec))
+    (let (1 sig) (dbuf_new U8 64))
+    (defer (dbuf_free sig))
+    (auth_sign_download_hex (read hkey) (read att_id) exp (inout sig))
+    (let (w blen) (dbuf_len public_base_url))
+    (var copy_len U32 blen)
+    (if (gt32 copy_len 0)
+      (then
+        (if (eq8 (dbuf_get public_base_url (sub32 copy_len 1)) '/')
+          (then (assign copy_len (sub32 copy_len 1))))))
+    (buf_push_span (inout url_out) (read public_base_url) (StrSpan 0 copy_len))
+    (buf_push_str (inout url_out) "/attachments/download/")
+    (buf_push_buf (inout url_out) (read att_id))
+    (buf_push_str (inout url_out) "?expires=")
+    (buf_push_u32 (inout url_out) exp)
+    (buf_push_str (inout url_out) "&sig=")
+    (buf_push_buf (inout url_out) (read sig))))
+
+(fn auth_verify_download_sig
+  (params
+    (read hkey (DynBuf U8))
+    (read att_id (DynBuf U8))
+    (w expires_sec U32)
+    (read sig_hex (DynBuf U8))
+    (w now_sec U32))
+  (ret Bool)
+  (body
+    (if (notb (km_is_safe_id (read att_id))) (then (return false)))
+    (if (lt32 expires_sec now_sec) (then (return false)))
+    (if (ne32 (dbuf_len sig_hex) 64) (then (return false)))
+    (let (1 exp_hex) (dbuf_new U8 64))
+    (defer (dbuf_free exp_hex))
+    (auth_sign_download_hex (read hkey) (read att_id) expires_sec (inout exp_hex))
+    (let (1 got_lo) (dbuf_new U8 64))
+    (defer (dbuf_free got_lo))
+    (km_lowercase_buf (read sig_hex) (inout got_lo))
+    (return (crypto_ct_eq (read got_lo) (read exp_hex)))))

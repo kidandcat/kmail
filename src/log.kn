@@ -1,0 +1,65 @@
+; Structured JSON logger.
+; Security invariant: NEVER logs message bodies, Subject headers (apps embed
+; 6-digit OTP codes in Subject), raw API keys, or webhook secrets.
+
+(import "std/result.kn")
+(import "std/str.kn")
+(import "std/io.kn")
+(import "std/time.kn")
+
+(fn log_push_json_escaped (params (inout out (DynBuf U8)) (read s (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_push out 34)
+    (let (w n) (dbuf_len s))
+    (for (i 0..n)
+      (let (w c) (dbuf_get s i))
+      (if (eq8 c 34) (then (buf_push_str (inout out) "\\\""))
+        (else (if (eq8 c 92) (then (buf_push_str (inout out) "\\\\"))
+            (else (if (eq8 c 10) (then (buf_push_str (inout out) "\\n"))
+                (else (if (eq8 c 13) (then (buf_push_str (inout out) "\\r"))
+                    (else (if (eq8 c 9) (then (buf_push_str (inout out) "\\t"))
+                        (else (if (lt8 c 32) (then (dbuf_push out 32))
+                            (else (dbuf_push out c))))))))))))))
+    (dbuf_push out 34)))
+
+(fn log_event
+  (params
+    (w level Str)
+    (w event Str)
+    (read msg_id (DynBuf U8))
+    (read domain (DynBuf U8))
+    (read rcpt_domain (DynBuf U8))
+    (w status Str)
+    (w code U32)
+    (w ms U32))
+  (ret Unit)
+  (body
+    (let (1 out) (dbuf_new U8 256))
+    (defer (dbuf_free out))
+    (buf_push_str (inout out) "{\"ts\":")
+    (buf_push_u32 (inout out) (time_unix_sec))
+    (buf_push_str (inout out) ",\"level\":\"")
+    (buf_push_str (inout out) level)
+    (buf_push_str (inout out) "\",\"event\":\"")
+    (buf_push_str (inout out) event)
+    (buf_push_str (inout out) "\"")
+    (if (gt32 (dbuf_len msg_id) 0)
+      (then (buf_push_str (inout out) ",\"msg_id\":") (log_push_json_escaped (inout out) (read msg_id))))
+    (if (gt32 (dbuf_len domain) 0)
+      (then (buf_push_str (inout out) ",\"domain\":") (log_push_json_escaped (inout out) (read domain))))
+    (if (gt32 (dbuf_len rcpt_domain) 0)
+      (then (buf_push_str (inout out) ",\"rcpt_domain\":") (log_push_json_escaped (inout out) (read rcpt_domain))))
+    (if (gt32 (str_len status) 0)
+      (then (buf_push_str (inout out) ",\"status\":\"") (buf_push_str (inout out) status) (buf_push_str (inout out) "\"")))
+    (if (gt32 code 0)
+      (then (buf_push_str (inout out) ",\"code\":") (buf_push_u32 (inout out) code)))
+    (if (gt32 ms 0)
+      (then (buf_push_str (inout out) ",\"ms\":") (buf_push_u32 (inout out) ms)))
+    (dbuf_push out 125)
+    (stdout_writeln_buf (read out))))
+
+(fn log_simple (params (w level Str) (w event Str) (read detail (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 e) (dbuf_new U8 0))
+    (defer (dbuf_free e))
+    (log_event level event (read detail) (read e) (read e) "" 0 0)))

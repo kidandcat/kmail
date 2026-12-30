@@ -1,0 +1,43 @@
+[Unit]
+Description=kernite-mail transactional SMTP and Resend-compatible HTTP API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kernite-mail
+Group=kernite-mail
+EnvironmentFile=/etc/kernite-mail/kernite-mail.env
+ExecStart=/opt/kernite-mail/kernite-mail serve \
+  --data-dir /var/lib/kernite-mail \
+  --hostname ${KM_HOSTNAME} \
+  --server-ipv4 ${KM_SERVER_IPV4} \
+  --http-bind ${KM_HTTP_BIND} \
+  --http-port ${KM_HTTP_PORT} \
+  --http-tls=${KM_HTTP_TLS} \
+  --smtp-bind ${KM_SMTP_BIND} \
+  --smtp-port ${KM_SMTP_PORT} \
+  --tls-cert /etc/kernite-mail/tls/fullchain.pem \
+  --tls-key /etc/kernite-mail/tls/privkey.pem \
+  --public-base-url ${KM_PUBLIC_BASE_URL}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/kernite-mail
+ReadOnlyPaths=/etc/kernite-mail/tls
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=128
+LimitNOFILE=4096
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
