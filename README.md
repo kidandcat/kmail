@@ -1,6 +1,6 @@
-# kernite-mail
+# kmail
 
-> **Status: Experimental.** `kernite-mail` is not yet used in production and has
+> **Status: Experimental.** kmail is not yet used in production and has
 > not been soak-tested against live external mail exchangers (Gmail, Outlook,
 > iCloud, etc.). Expect edge cases and keep a rollback path when evaluating it.
 
@@ -9,6 +9,8 @@ A self-hosted transactional mail server written in pure
 dependencies, compiles to strict ISO C99). Implements a Resend-compatible
 HTTP/HTTPS API, durable outbound delivery queue, inbound SMTP server, DKIM/SPF/DMARC,
 and Svix-compatible webhooks.
+
+The binary, service and configuration paths are still named `kernite-mail`.
 
 ## Requirements
 

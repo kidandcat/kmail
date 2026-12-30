@@ -1,3 +1,3 @@
-module github.com/kidandcat/kernite-mail
+module github.com/kidandcat/kmail
 
 kern 0.13
