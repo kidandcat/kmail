@@ -1,8 +1,10 @@
 # kmail
 
-> **Status: Experimental.** kmail is not yet used in production and has
-> not been soak-tested against live external mail exchangers (Gmail, Outlook,
-> iCloud, etc.). Expect edge cases and keep a rollback path when evaluating it.
+> **Status: In production (single-node, experimental scope).** kmail is running
+> in production for transactional email delivery (live-tested with TLS 1.3
+> `STARTTLS`, RSA-2048 DKIM, SPF, DMARC, and `lego` HTTP-01 ACME certificates).
+> Keep a rollback path and external encrypted backups when operating it in
+> production.
 
 A self-hosted transactional mail server written in pure
 [Kernite](https://github.com/kidandcat/kernite) (zero external runtime
@@ -15,16 +17,21 @@ The binary, service and configuration paths are still named `kernite-mail`.
 ## Requirements
 
 - **Kernite toolchain**: [`github.com/kidandcat/kernite`](https://github.com/kidandcat/kernite)
-  at commit **`e77d32785bf94cba2e384158ef69d81015c5c5ed`** (`kern 0.13.0`, which
-  includes the mail `std/` modules: DNS/TCP/EDNS0, RSA/ECDSA signing, TLS 1.2 +
-  `STARTTLS`, MIME, DKIM, SPF, DMARC+PSL, and SMTP).
+  at commit **`9db896e1d6e0fddd80655606d0ca1695fc69357c`** or later (`kern 0.13.0`
+  plus the `std/tls.kn` fix handling optional `CertificateRequest (13)` in TLS 1.3
+  and TLS 1.2 clients).
+  > **Important:** Do **not** build kmail with older Kernite commits such as
+  > `e77d327`: servers that send an optional `CertificateRequest` during
+  > `STARTTLS` (including Gmail) fail the TLS handshake on `e77d327`, causing
+  > opportunistic `STARTTLS` to fall back to plaintext (logged as
+  > `smtp_starttls_fallback`).
 - A C99 compiler (`clang` or `gcc`), `make`, `bash`, `openssl`, `python3` (for
-  `crash-test`), and Go 1.23+ (for `interop`).
+  `crash-test` and `deploy/kernite-mail-backup.py`), and Go 1.23+ (for `interop`).
 
 ```sh
 git clone https://github.com/kidandcat/kernite.git
 cd kernite
-git checkout e77d32785bf94cba2e384158ef69d81015c5c5ed
+git checkout 9db896e1d6e0fddd80655606d0ca1695fc69357c
 ./bootstrap.sh
 export PATH="$PWD/build:$PATH"
 ```
@@ -40,7 +47,11 @@ export PATH="$PWD/build:$PATH"
     `GET /emails/receiving/{id}/attachments[/{att_id}]`, and expiring
     HMAC-SHA256 signed `GET /attachments/download/{att_id}`.
   - `GET/POST /domains` and live DNS-backed `POST /domains/{id}/verify`.
-  - `GET /health` and Prometheus `GET /metrics`.
+  - `GET /health`, `GET /backup-health` (reads `<data_dir>/backup-health.json`
+    and reports `ok s3_age_s=...` or `fail: ...`), and Prometheus `GET /metrics`.
+  - `POST /admin/backup` (`full_access` only): takes a consistent hot snapshot
+    into `<data_dir>/.backup-stage` without stopping the server (single-threaded
+    event loop guarantees zero concurrent writers).
 - **Multi-domain & non-disruptive DNS**:
   - Single global server identity (`--hostname`, e.g. `mail.example.com`) used
     for `EHLO`, `PTR`, TLS certificates, bounce-subdomain `MX`, and
@@ -53,14 +64,22 @@ export PATH="$PWD/build:$PATH"
     overwrite existing `MX`, `SPF`, or `DMARC` records silently.
   - General inbound email on port 25 is disabled by default per domain (opt in
     with `--inbound`).
-- **Durable queue & outbound delivery**:
+- **Durable queue, outbound delivery & disaster recovery**:
   - `std/db.kn` (`SyncFull`, CRC32 WAL, `flock`) + fsynced atomic `.eml` files,
     lease-before-send, and crash recovery (`leased` -> `queued` on restart).
-  - Dual DKIM signing (`rsa1` RSA-2048 + `ed1` Ed25519), MX lookup with RFC 7505
-    Null MX bounce and implicit A fallback, IPv4 by default (`--outbound-ipv6`
-    opt-in), opportunistic `STARTTLS` (SNI set to the remote MX host), VERP bounce
-    correlation with anti-suppression-poisoning check, exponential backoff with
-    CSPRNG jitter, and per-destination cap (2 items/domain/tick).
+  - Default RSA-2048 DKIM signing (`rsa1`); optional Ed25519 (`ed1`) opt-in via
+    `--dkim-ed25519` / `KM_DKIM_ED25519=true`.
+  - MX lookup with RFC 7505 Null MX bounce and implicit A fallback, IPv4 by
+    default (`--outbound-ipv6` opt-in), opportunistic `STARTTLS` (SNI set to the
+    remote MX host, logging negotiated TLS version, IANA cipher, sanitized SMTP
+    reply, and mandatory `warn` events on any plaintext fallback).
+  - Safe DR primitives: `--no-outbound` (run API/inbound without draining queue),
+    `restore --quarantine-pending` (quarantine due `queued`/`leased` items while
+    leaving future `scheduled_at` items untouched), `queue quarantine|release`,
+    `domain add --reuse-keys`, and `key import --key-file`.
+  - `deploy/kernite-mail-backup.py`: 15-minute consistent hot encrypted S3
+    backups (OpenSSL `aes-256-cbc -pbkdf2 -iter 200000 -md sha256` + HMAC-SHA256
+    manifest verification, read-back confirmation, 7d full / 30d daily retention).
 - **Security & privacy**:
   - Salted 1,000-round SHA-256 API keys (`send_only` / `full_access`, optional
     domain restriction, constant-time check, fixed-window RPM rate limiter).
@@ -70,8 +89,8 @@ export PATH="$PWD/build:$PATH"
   - Svix-compatible webhooks with pinned-IP SSRF guard for both HTTP and HTTPS.
   - Fail-closed `--http-tls` (aborts startup if cert/key missing) and hot-reload
     on `SIGHUP` or 30 s SHA-256 fingerprint polling.
-  - Structured JSON logs omit message bodies, `Subject:` headers (to avoid
-    leaking one-time login codes), API keys, and webhook secrets.
+  - Structured JSON logs omit message bodies, `Subject:` headers, API keys, and
+    webhook secrets.
   - Unauthenticated attachment downloads enforce `Content-Disposition: attachment`,
     `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`,
     and CRLF sanitization of `Content-Type`.
@@ -83,14 +102,14 @@ export PATH="$PWD/build:$PATH"
 - **At-least-once duplicate window**: if killed (`SIGKILL`) *after* the remote
   MTA returns `250 OK` to `DATA` and *before* the local database commits
   `status = 'delivered'`, the message is resent once on restart (zero accepted
-  messages lost).
+  messages lost). On DR restore, pass `--quarantine-pending` so due messages
+  from an older snapshot are quarantined instead of re-sent.
 - `tags` on `POST /emails` are accepted for compatibility but ignored; `GET /emails/{id}`
   reports current `last_event` rather than a full historical event array.
 - Keys are stored on disk under strict OS permissions (`0700`); no external KMS
   envelope encryption yet.
-- Requires an external ACME client (such as `lego` via DNS-01 timer) for TLS
-  certificate issuance and renewal.
-- Not yet tested against live external MTAs or live ACME issuance.
+- Requires an external ACME client (such as `lego` via HTTP-01 or DNS-01 timer)
+  for TLS certificate issuance and renewal.
 
 ## Quick Start
 
@@ -113,15 +132,17 @@ kernite-mail serve [--data-dir PATH] [--hostname FQDN] [--server-ipv4 IPv4] \
   [--http-bind IP] [--http-port PORT] [--http-tls] \
   [--smtp-bind IP] [--smtp-port PORT] [--smtp-outbound-port PORT] \
   [--tls-cert PEM] [--tls-key PEM] [--public-base-url URL] \
-  [--dns-server IP] [--dns-port PORT] [--outbound-ipv6] [--allow-loopback-webhooks] \
+  [--dns-server IP] [--dns-port PORT] [--outbound-ipv6] [--no-outbound] \
+  [--dkim-ed25519] [--allow-loopback-webhooks] [--backup-max-age-sec N] \
   [--retention-days N] [--dnsbl-zone ZONE] [--alert-webhook-url URL]
 
-kernite-mail domain add <domain> [--bounce-domain <fqdn>] [--inbound|--no-inbound] [--data-dir PATH]
+kernite-mail domain add <domain> [--bounce-domain <fqdn>] [--inbound|--no-inbound] [--reuse-keys] [--data-dir PATH]
 kernite-mail domain set <domain> [--bounce-domain <fqdn>] [--inbound|--no-inbound] [--data-dir PATH]
 kernite-mail domain list [--data-dir PATH]
 kernite-mail dns <domain> --server-ipv4 <IPv4> [--hostname FQDN] [--dns-server IP] [--dns-port PORT] [--data-dir PATH]
 
 kernite-mail key create <name> <send_only|full_access> [domain|*] [rpm] [--data-dir PATH]
+kernite-mail key import <name> <send_only|full_access> [domain|*] [rpm] --key-file <json> [--data-dir PATH]
 kernite-mail key list [--data-dir PATH]
 kernite-mail key revoke <key_id> [--data-dir PATH]
 
@@ -130,13 +151,14 @@ kernite-mail webhook list [--data-dir PATH]
 kernite-mail webhook remove <webhook_id> [--data-dir PATH]
 
 kernite-mail suppression list|add|remove [email] [--data-dir PATH]
-kernite-mail queue list|stats [--data-dir PATH]
+kernite-mail queue list|stats|quarantine|release <item_id|all> [--data-dir PATH]
 kernite-mail backup <dest_dir> [--data-dir PATH]
-kernite-mail restore <src_dir> [--data-dir PATH]
+kernite-mail restore <src_dir> [--quarantine-pending] [--data-dir PATH]
 ```
 
 ## Documentation & Licensing
 
-- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — generic server deployment, `lego` DNS-01 TLS, firewall, caller outbox resilience, DNS audit, and rollback.
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — generic server deployment, `lego` HTTP-01/DNS-01 TLS, 15-min encrypted S3 hot backups, DR restore flags, firewall, caller outbox resilience, DNS audit, and rollback.
 - [`docs/RESEND_COMPATIBILITY.md`](docs/RESEND_COMPATIBILITY.md) — Resend API compatibility and behavior table.
+- [`deploy/`](deploy/) — generic systemd units, env templates, `kernite-mail-cert.sh`, and `kernite-mail-backup.py`.
 - [`LICENSE`](LICENSE) — MIT. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for reference attributions (Mox MIT, Go BSD-3-Clause, Mozilla PSL MPL-2.0; zero AGPL/GPL code copied).

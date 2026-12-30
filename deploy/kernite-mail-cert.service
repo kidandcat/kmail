@@ -1,15 +1,13 @@
 [Unit]
-Description=Renew TLS certificate for kernite-mail via lego DNS-01
+Description=Issue/Renew TLS certificate for kernite-mail via lego HTTP-01
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/kernite-mail/lego.env
-ExecStart=/bin/sh -ec 'if [ -f "/etc/kernite-mail/lego/certificates/${KM_HOSTNAME}.crt" ]; then exec /usr/local/bin/lego --dns "${KM_ACME_DNS_PROVIDER}" --email "${KM_ACME_EMAIL}" --domains "${KM_HOSTNAME}" --path /etc/kernite-mail/lego --pem renew --days 30; else exec /usr/local/bin/lego --dns "${KM_ACME_DNS_PROVIDER}" --email "${KM_ACME_EMAIL}" --domains "${KM_HOSTNAME}" --path /etc/kernite-mail/lego --pem run; fi'
-ExecStartPost=/bin/sh -c 'install -o root -g kernite-mail -m 0440 "/etc/kernite-mail/lego/certificates/${KM_HOSTNAME}.crt" /etc/kernite-mail/tls/fullchain.pem && install -o root -g kernite-mail -m 0440 "/etc/kernite-mail/lego/certificates/${KM_HOSTNAME}.key" /etc/kernite-mail/tls/privkey.pem'
-ExecStartPost=/bin/systemctl reload-or-try-restart kernite-mail.service
+ExecStart=/usr/local/sbin/kernite-mail-cert.sh
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=/etc/kernite-mail/lego /etc/kernite-mail/tls
+ReadWritePaths=/etc/kernite-mail/lego /etc/kernite-mail/tls /var/lib/kernite-mail-acme

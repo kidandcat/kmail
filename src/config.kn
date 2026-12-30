@@ -24,6 +24,7 @@
   (tls_key_path (DynBuf U8))
   (public_base_url (DynBuf U8))
   (outbound_ipv6 Bool)
+  (outbound_enabled Bool)
   (dkim_ed25519 Bool)
   (allow_loopback_webhooks Bool)
   (dns_server_ip (DynBuf U8))
@@ -35,9 +36,13 @@
   (delivery_interval_ms U32)
   (server_ipv4 (DynBuf U8))
   (dnsbl_zone (DynBuf U8))
+  (backup_max_age_sec U32)
   (cli_bounce_domain (DynBuf U8))
   (cli_inbound_set Bool)
-  (cli_inbound_val Bool))
+  (cli_inbound_val Bool)
+  (cli_reuse_keys Bool)
+  (cli_quarantine_pending Bool)
+  (cli_key_file (DynBuf U8)))
 
 (fn env_parse_bool_or (params (w name Str) (w def Bool)) (ret Bool)
   (body
@@ -64,6 +69,7 @@
         (env_get_or "KM_TLS_KEY" "")
         (env_get_or "KM_PUBLIC_BASE_URL" "http://127.0.0.1:8025")
         (env_parse_bool_or "KM_OUTBOUND_IPV6" false)
+        (env_parse_bool_or "KM_OUTBOUND_ENABLED" true)
         (env_parse_bool_or "KM_DKIM_ED25519" false)
         (env_parse_bool_or "KM_ALLOW_LOOPBACK_WEBHOOKS" false)
         (env_get_or "KM_DNS_SERVER_IP" "")
@@ -75,13 +81,18 @@
         (env_get_u32 "KM_DELIVERY_INTERVAL_MS" 1000)
         (env_get_or "KM_SERVER_IPV4" "")
         (env_get_or "KM_DNSBL_ZONE" "")
+        (env_get_u32 "KM_BACKUP_MAX_AGE_SEC" 2100)
         (dbuf_new U8 0)
         false
-        false))))
+        false
+        false
+        false
+        (dbuf_new U8 0)))))
 
 (fn config_free (params (1 c MailConfig)) (ret Unit)
   (body
-    (unpack c (dd hn hb _hp _ht sb _sp _sop tc tk pb _v6 _ed _lw di _dp aw _rd _mb _st _dm siv dz cbd _cis _civ))
+    (unpack c (dd hn hb _hp _ht sb _sp _sop tc tk pb _v6 _oe _ed _lw di _dp aw _rd _mb _st _dm siv dz _bm cbd _cis _civ _crk _cqp ckf))
+    (dbuf_free ckf)
     (dbuf_free cbd)
     (dbuf_free dz)
     (dbuf_free siv)
@@ -159,7 +170,9 @@
       (if (buf_eq_str (read a) "--delivery-interval-ms") (then (assign need_val true)))
       (if (buf_eq_str (read a) "--server-ipv4") (then (assign need_val true)))
       (if (buf_eq_str (read a) "--dnsbl-zone") (then (assign need_val true)))
+      (if (buf_eq_str (read a) "--backup-max-age-sec") (then (assign need_val true)))
       (if (buf_eq_str (read a) "--bounce-domain") (then (assign need_val true)))
+      (if (buf_eq_str (read a) "--key-file") (then (assign need_val true)))
       (if need_val
         (then
           (assign handled true)
@@ -186,7 +199,9 @@
           (if (buf_eq_str (read a) "--delivery-interval-ms") (then (set! cfg delivery_interval_ms (config_parse_u32_flag (read v) (inout ok_b)))))
           (if (buf_eq_str (read a) "--server-ipv4") (then (config_set_buf (inout (field cfg server_ipv4)) (read v))))
           (if (buf_eq_str (read a) "--dnsbl-zone") (then (config_set_buf (inout (field cfg dnsbl_zone)) (read v))))
+          (if (buf_eq_str (read a) "--backup-max-age-sec") (then (set! cfg backup_max_age_sec (config_parse_u32_flag (read v) (inout ok_b)))))
           (if (buf_eq_str (read a) "--bounce-domain") (then (config_set_buf (inout (field cfg cli_bounce_domain)) (read v))))
+          (if (buf_eq_str (read a) "--key-file") (then (config_set_buf (inout (field cfg cli_key_file)) (read v))))
           (dbuf_free v)))
       (if (notb handled)
         (then
@@ -196,6 +211,18 @@
             (then (set! cfg outbound_ipv6 true) (assign handled true)))
           (if (buf_eq_str (read a) "--outbound-ipv6=false")
             (then (set! cfg outbound_ipv6 false) (assign handled true)))
+          (if (buf_eq_str (read a) "--outbound-enabled")
+            (then (set! cfg outbound_enabled true) (assign handled true)))
+          (if (buf_eq_str (read a) "--outbound-enabled=true")
+            (then (set! cfg outbound_enabled true) (assign handled true)))
+          (if (buf_eq_str (read a) "--outbound-enabled=false")
+            (then (set! cfg outbound_enabled false) (assign handled true)))
+          (if (buf_eq_str (read a) "--no-outbound")
+            (then (set! cfg outbound_enabled false) (assign handled true)))
+          (if (buf_eq_str (read a) "--reuse-keys")
+            (then (set! cfg cli_reuse_keys true) (assign handled true)))
+          (if (buf_eq_str (read a) "--quarantine-pending")
+            (then (set! cfg cli_quarantine_pending true) (assign handled true)))
           (if (buf_eq_str (read a) "--dkim-ed25519")
             (then (set! cfg dkim_ed25519 true) (assign handled true)))
           (if (buf_eq_str (read a) "--dkim-ed25519=true")

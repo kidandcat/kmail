@@ -1,0 +1,11 @@
+[Unit]
+Description=15-minute encrypted S3 backup timer for kernite-mail
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -33,6 +33,7 @@ ProtectHome=yes
 ReadWritePaths=/var/lib/kernite-mail
 ReadOnlyPaths=/etc/kernite-mail/tls
 MemoryMax=256M
+MemorySwapMax=0
 CPUQuota=50%
 TasksMax=128
 LimitNOFILE=4096

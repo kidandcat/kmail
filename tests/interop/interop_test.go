@@ -1672,3 +1672,197 @@ func boolInt(b bool) int {
 	}
 	return 0
 }
+
+
+func TestHotBackupBackupHealthQuarantineAndNoOutbound(t *testing.T) {
+	bin := os.Getenv("KM_BIN")
+	if bin == "" {
+		bin = filepath.Join("..", "..", "build", "kernite-mail")
+	}
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	runCLI := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cli %v failed: %v\n%s", args, err, string(out))
+		}
+		return string(out)
+	}
+	runCLI("domain", "add", "example.org", "--data-dir", dataDir)
+	fullJSON := runCLI("key", "create", "ops", "full_access", "*", "60", "--data-dir", dataDir)
+	sendJSON := runCLI("key", "create", "snd", "send_only", "example.org", "60", "--data-dir", dataDir)
+	var fullKey, sendKey struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal([]byte(fullJSON), &fullKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(sendJSON), &sendKey); err != nil {
+		t.Fatal(err)
+	}
+	sendKeyFile := filepath.Join(tmp, "snd.json")
+	if err := os.WriteFile(sendKeyFile, []byte(sendJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sinkLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sinkLn.Close()
+	sinkHits := 0
+	var sinkMu sync.Mutex
+	go func() {
+		for {
+			c, err := sinkLn.Accept()
+			if err != nil {
+				return
+			}
+			sinkMu.Lock()
+			sinkHits++
+			sinkMu.Unlock()
+			_ = c.Close()
+		}
+	}()
+
+	httpPort := freeTCPPort(t)
+	smtpPort := freeTCPPort(t)
+	srv := exec.Command(bin, "serve",
+		"--data-dir", dataDir,
+		"--hostname", "mail.example.com",
+		"--server-ipv4", "127.0.0.1",
+		"--http-bind", "127.0.0.1",
+		"--http-port", strconv.Itoa(httpPort),
+		"--smtp-bind", "127.0.0.1",
+		"--smtp-port", strconv.Itoa(smtpPort),
+		"--smtp-outbound-port", strconv.Itoa(sinkLn.Addr().(*net.TCPAddr).Port),
+		"--no-outbound",
+		"--backup-max-age-sec", "60",
+	)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stopSrv := func(cmd *exec.Cmd) {
+		if cmd.Process != nil && cmd.Process.Pid > 1 {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			_, _ = cmd.Process.Wait()
+			cmd.Process = nil
+		}
+	}
+	defer stopSrv(srv)
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", httpPort)
+	waitFor(t, 5*time.Second, func() bool {
+		r, err := http.Get(base + "/health")
+		if err != nil {
+			return false
+		}
+		_ = r.Body.Close()
+		return r.StatusCode == 200
+	}, "no-outbound server health")
+
+	getBH := func() string {
+		t.Helper()
+		r, err := http.Get(base + "/backup-health")
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if r.StatusCode != 200 {
+			t.Fatalf("/backup-health status=%d", r.StatusCode)
+		}
+		return string(b)
+	}
+	if b := getBH(); !strings.HasPrefix(b, "fail:") {
+		t.Fatalf("expected missing backup-health to report fail:, got %q", b)
+	}
+	now := time.Now().Unix()
+	_ = os.WriteFile(filepath.Join(dataDir, "backup-health.json"), []byte(fmt.Sprintf(`{"ok":true,"last_ok_ts":%d,"enc_bytes":1234,"snapshots":3,"error":""}`, now)), 0o644)
+	if b := getBH(); !strings.HasPrefix(b, "ok s3_age_s=") {
+		t.Fatalf("expected fresh backup-health ok, got %q", b)
+	}
+	_ = os.WriteFile(filepath.Join(dataDir, "backup-health.json"), []byte(fmt.Sprintf(`{"ok":true,"last_ok_ts":%d,"enc_bytes":1234,"snapshots":3,"error":""}`, now-120)), 0o644)
+	if b := getBH(); !strings.HasPrefix(b, "fail: external backup stale") {
+		t.Fatalf("expected stale backup-health fail, got %q", b)
+	}
+	_ = os.WriteFile(filepath.Join(dataDir, "backup-health.json"), []byte(fmt.Sprintf(`{"ok":false,"last_ok_ts":%d,"enc_bytes":1234,"snapshots":3,"error":"S3 PUT failed"}`, now)), 0o644)
+	if b := getBH(); !strings.HasPrefix(b, "fail: S3 PUT failed") {
+		t.Fatalf("expected error backup-health fail, got %q", b)
+	}
+
+	// Queue one email while --no-outbound is active; verify sink receives 0 hits
+	req, _ := http.NewRequest("POST", base+"/emails", strings.NewReader(`{"from":"a@example.org","to":["u@dest.test"],"subject":"hold","text":"hi"}`))
+	req.Header.Set("Authorization", "Bearer "+sendKey.APIKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /emails failed: %v %v", err, resp)
+	}
+	_ = resp.Body.Close()
+	time.Sleep(1200 * time.Millisecond)
+	sinkMu.Lock()
+	hits := sinkHits
+	sinkMu.Unlock()
+	if hits != 0 {
+		t.Fatalf("--no-outbound violated: sink got %d connections", hits)
+	}
+
+	// send_only key rejected on POST /admin/backup
+	req, _ = http.NewRequest("POST", base+"/admin/backup", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer "+sendKey.APIKey)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 403 {
+		t.Fatalf("expected 403 for send_only on /admin/backup, got %v %v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	// full_access hot backup while running
+	req, _ = http.NewRequest("POST", base+"/admin/backup", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer "+fullKey.APIKey)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("POST /admin/backup failed: %v %v", err, resp)
+	}
+	var bk struct {
+		Status   string `json:"status"`
+		StageDir string `json:"stage_dir"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&bk)
+	_ = resp.Body.Close()
+	if bk.Status != "ok" || bk.StageDir == "" {
+		t.Fatalf("bad /admin/backup response: %+v", bk)
+	}
+
+	// Restore with --quarantine-pending into a fresh dir and verify stats
+	restoredDir := filepath.Join(tmp, "restored")
+	runCLI("restore", bk.StageDir, "--quarantine-pending", "--data-dir", restoredDir)
+	statsOut := runCLI("queue", "stats", "--data-dir", restoredDir)
+	if !strings.Contains(statsOut, `"quarantined":1`) || !strings.Contains(statsOut, `"queued":0`) {
+		t.Fatalf("expected quarantined=1 queued=0 after restore, got %s", statsOut)
+	}
+
+	// Verify key import + domain add --reuse-keys CLI roundtrip
+	bootDir := filepath.Join(tmp, "boot")
+	if err := os.MkdirAll(filepath.Join(bootDir, "keys"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, suf := range []string{"_rsa.pem", "_ed.seed"} {
+		b, err := os.ReadFile(filepath.Join(dataDir, "keys", "example.org"+suf))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bootDir, "keys", "example.org"+suf), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCLI("domain", "add", "example.org", "--bounce-domain", "bounce.example.org", "--no-inbound", "--reuse-keys", "--data-dir", bootDir)
+	runCLI("key", "import", "snd", "send_only", "example.org", "60", "--key-file", sendKeyFile, "--data-dir", bootDir)
+	origPub, _ := os.ReadFile(filepath.Join(dataDir, "keys", "example.org_rsa.pub"))
+	bootPub, _ := os.ReadFile(filepath.Join(bootDir, "keys", "example.org_rsa.pub"))
+	if !bytes.Equal(origPub, bootPub) {
+		t.Fatal("reused RSA public key mismatch")
+	}
+	stopSrv(srv)
+}

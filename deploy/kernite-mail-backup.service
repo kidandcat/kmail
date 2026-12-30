@@ -1,0 +1,18 @@
+[Unit]
+Description=Consistent encrypted hot backup of kernite-mail to S3 Object Storage
+After=network-online.target kernite-mail.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/kernite-mail/kernite-mail.env
+EnvironmentFile=/etc/kernite-mail/backup-s3.env
+ExecStart=/usr/bin/python3 /usr/local/sbin/kernite-mail-backup.py backup
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/kernite-mail
+ReadWritePaths=/var/lib/kernite-mail /var/backups/kernite-mail
+MemoryMax=128M
+MemorySwapMax=0
