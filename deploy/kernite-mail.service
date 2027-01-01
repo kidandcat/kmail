@@ -8,6 +8,7 @@ Type=simple
 User=kernite-mail
 Group=kernite-mail
 EnvironmentFile=/etc/kernite-mail/kernite-mail.env
+EnvironmentFile=-/etc/kernite-mail/s3-store.env
 ExecStart=/opt/kernite-mail/kernite-mail serve \
   --data-dir /var/lib/kernite-mail \
   --hostname ${KM_HOSTNAME} \

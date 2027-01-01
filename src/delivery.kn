@@ -22,6 +22,7 @@
 (import "log.kn")
 (import "storage.kn")
 (import "webhooks.kn")
+(import "archive.kn")
 
 (fn deliv_base_backoff_sec (params (w attempt U32)) (ret U32)
   (body
@@ -45,10 +46,11 @@
         (assign extra (div32 (mul32 base pct) 100))))
     (return (add32 base extra))))
 
-(fn deliv_sign_dual_dkim
+(fn deliv_sign_dual_dkim_sel
   (params
     (read store MailStore)
     (read from_domain (DynBuf U8))
+    (read rsa_sel_in (DynBuf U8))
     (read raw_msg (DynBuf U8))
     (w include_ed25519 Bool)
     (inout signed_out (DynBuf U8)))
@@ -56,11 +58,14 @@
   (body
     (dbuf_clear signed_out)
     (let (w now) (time_unix_sec))
-    ; Step 1: sign with RSA-2048 (selector rsa1)
+    ; Step 1: sign with RSA-2048 using the domain's configured selector
     (let (1 after_rsa) (dbuf_new U8 (add32 (dbuf_len raw_msg) 2048)))
     (defer (dbuf_free after_rsa))
-    (let (1 rsa_sel) (buf_from_str "rsa1"))
+    (let (1 rsa_sel) (dbuf_new U8 64))
     (defer (dbuf_free rsa_sel))
+    (if (eq32 (dbuf_len rsa_sel_in) 0)
+      (then (buf_push_str (inout rsa_sel) "rsa1"))
+      (else (buf_push_buf (inout rsa_sel) (read rsa_sel_in))))
     (match (storage_load_dkim_rsa (read store) (read from_domain))
       ((Err e) (return (ErrUnit e)))
       ((Ok rk)
@@ -80,11 +85,37 @@
     (defer (dbuf_free ed_sel))
     (return (dkim_sign_ed25519 (read after_rsa) (read from_domain) (read ed_sel) (read ed_seed) now (inout signed_out)))))
 
+(fn deliv_sign_dual_dkim
+  (params
+    (read store MailStore)
+    (read from_domain (DynBuf U8))
+    (read raw_msg (DynBuf U8))
+    (w include_ed25519 Bool)
+    (inout signed_out (DynBuf U8)))
+  (ret ResUnit)
+  (body
+    (let (1 def_sel) (buf_from_str "rsa1")) (defer (dbuf_free def_sel))
+    (return (deliv_sign_dual_dkim_sel (read store) (read from_domain) (read def_sel) (read raw_msg) include_ed25519 (inout signed_out)))))
+
 ; Reads from_addr and subject from out_meta:<email_id> KV JSON for webhook payloads.
 (fn deliv_load_meta_fields (params (inout store MailStore) (read email_id (DynBuf U8)) (inout from_out (DynBuf U8)) (inout subj_out (DynBuf U8))) (ret Unit)
   (body
     (dbuf_clear from_out)
     (dbuf_clear subj_out)
+    (let (1 q) (dbuf_new U8 256)) (defer (dbuf_free q))
+    (buf_push_str (inout q) "SELECT from_addr, subject FROM outbound_archive WHERE id = ")
+    (km_sql_push_quoted (inout q) (read email_id))
+    (var got_arch Bool false)
+    (match (db_exec_buf (inout (field store db)) (read q))
+      ((Err _))
+      ((Ok r)
+        (if (gt32 (db_result_row_count (read r)) 0)
+          (then
+            (assign got_arch true)
+            (let (w _f) (db_result_cell_text_push (read r) 0 0 (inout from_out)))
+            (let (w _s) (db_result_cell_text_push (read r) 0 1 (inout subj_out)))))
+        (db_result_free r)))
+    (if got_arch (then (return)))
     (let (1 meta) (dbuf_new U8 512))
     (defer (dbuf_free meta))
     (if (notb (storage_kv_get_prefixed (inout store) "out_meta:" (read email_id) (inout meta)))
@@ -155,6 +186,11 @@
     (buf_push_str (inout sql) "UPDATE outbound_emails SET status = 'delivered', last_event = 'delivered' WHERE id = ")
     (km_sql_push_quoted (inout sql) (read email_id))
     (let (w _u2) (storage_exec_buf_ok (inout (field store db)) (read sql)))
+    (dbuf_clear sql)
+    (buf_push_str (inout sql) "UPDATE outbound_archive SET status = 'delivered', last_event = 'delivered' WHERE id = ")
+    (km_sql_push_quoted (inout sql) (read email_id))
+    (let (w _u3) (storage_exec_buf_ok (inout (field store db)) (read sql)))
+    (arch_mark_outbound_meta_dirty (inout store) (read email_id))
     (storage_update_out_meta_event (inout store) (read email_id) "delivered")
     (set! (field store counters) outbound_delivered_total (add64 (get (field store counters) outbound_delivered_total) 1))
     (let (1 fa) (dbuf_new U8 256)) (defer (dbuf_free fa))
@@ -201,6 +237,11 @@
     (buf_push_str (inout sql) "UPDATE outbound_emails SET status = 'bounced', last_event = 'bounced' WHERE id = ")
     (km_sql_push_quoted (inout sql) (read email_id))
     (let (w _u2) (storage_exec_buf_ok (inout (field store db)) (read sql)))
+    (dbuf_clear sql)
+    (buf_push_str (inout sql) "UPDATE outbound_archive SET status = 'bounced', last_event = 'bounced' WHERE id = ")
+    (km_sql_push_quoted (inout sql) (read email_id))
+    (let (w _u3) (storage_exec_buf_ok (inout (field store db)) (read sql)))
+    (arch_mark_outbound_meta_dirty (inout store) (read email_id))
     (if add_suppress
       (then (let (w _sa) (storage_add_suppression (inout store) (read rcpt_addr) "hard_bounce" (read diag)))))
     (storage_update_out_meta_event (inout store) (read email_id) "bounced")
@@ -438,7 +479,10 @@
         (dbuf_free dm)
         (return))
       ((Ok raw_eml)
-        (let (w sr) (deliv_sign_dual_dkim (read store) (read from_dom) (read raw_eml) (get cfg dkim_ed25519) (inout signed_msg)))
+        (let (1 rsa_sel) (dbuf_new U8 64))
+        (storage_get_domain_rsa_selector (inout store) (read from_dom) (inout rsa_sel))
+        (let (w sr) (deliv_sign_dual_dkim_sel (read store) (read from_dom) (read rsa_sel) (read raw_eml) (get cfg dkim_ed25519) (inout signed_msg)))
+        (dbuf_free rsa_sel)
         (dbuf_free raw_eml)
         (if (notb (res_unit_is_ok sr))
           (then

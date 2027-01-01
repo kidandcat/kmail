@@ -347,6 +347,79 @@ def write_health_status(data_dir: Path, payload: dict[str, Any]) -> None:
         print(f"warning: failed writing backup-health.json: {e}", file=sys.stderr)
 
 
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    if not path.is_dir():
+        return 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _write_disk_health(data_dir: Path) -> dict[str, Any]:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    vfs = os.statvfs(str(data_dir))
+    total_b = vfs.f_blocks * vfs.f_frsize
+    avail_b = vfs.f_bavail * vfs.f_frsize
+    free_pct = int((avail_b * 100) // total_b) if total_b > 0 else 0
+    free_mb = int(avail_b // (1024 * 1024))
+    db_bytes = 0
+    for name in ("mail.db", "mail.db-wal", "mail.db-shm"):
+        fp = data_dir / name
+        if fp.is_file():
+            try:
+                db_bytes += fp.stat().st_size
+            except OSError:
+                pass
+    spool_bytes = _dir_bytes(data_dir / "inbound") + _dir_bytes(data_dir / "att") + _dir_bytes(data_dir / "queue")
+    now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    out = data_dir / "disk-health.json"
+    est_growth_mb_day = 0
+    if out.is_file():
+        try:
+            prev = json.loads(out.read_text(encoding="utf-8"))
+            prev_ts = int(prev.get("ts", 0) or 0)
+            prev_db = int(prev.get("db_bytes", 0) or 0)
+            prev_sp = int(prev.get("spool_bytes", 0) or 0)
+            dt_s = now_ts - prev_ts
+            if dt_s >= 300:
+                delta_b = max(0, (db_bytes + spool_bytes) - (prev_db + prev_sp))
+                est_growth_mb_day = int((delta_b * 86400) // (dt_s * 1024 * 1024))
+            else:
+                est_growth_mb_day = int(prev.get("est_growth_mb_day", 0) or 0)
+        except Exception:
+            est_growth_mb_day = 0
+    payload = {
+        "free_pct": free_pct,
+        "free_mb": free_mb,
+        "db_bytes": db_bytes,
+        "spool_bytes": spool_bytes,
+        "est_growth_mb_day": est_growth_mb_day,
+        "ts": now_ts,
+    }
+    tmp = data_dir / ".disk-health.json.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    _chown_mail_user(tmp)
+    os.replace(tmp, out)
+    return payload
+
+
+def cmd_disk_check(args: argparse.Namespace) -> int:
+    data_dir = Path(os.environ.get("KM_DATA_DIR", "/var/lib/kernite-mail"))
+    payload = _write_disk_health(data_dir)
+    print(json.dumps({"ok": True, **payload}))
+    return 0
+
+
 def read_prev_health(data_dir: Path) -> dict[str, Any]:
     p = data_dir / "backup-health.json"
     if not p.is_file():
@@ -570,6 +643,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
             "error": "",
         }
         write_health_status(data_dir, health)
+        _write_disk_health(data_dir)
         print(json.dumps({**manifest, "snapshots": snaps, "pruned": pruned, "ok": True}))
         return 0
     except Exception as exc:
@@ -716,6 +790,9 @@ def main() -> int:
     pr.add_argument("--out-dir", required=True)
     pr.add_argument("--key", default="latest")
     pr.set_defaults(func=cmd_restore)
+
+    pd = sub.add_parser("disk-check")
+    pd.set_defaults(func=cmd_disk_check)
 
     args = p.parse_args()
     load_env_file(args.env_file)

@@ -341,3 +341,161 @@
           (then (buf_push_str (inout err_out) "scheduled_at cannot exceed 30 days in the future") (return false)))))
     (dbuf_push out_sec utc_sec)
     (return true)))
+
+; Validates a DNS DKIM selector label ([a-z0-9][a-z0-9-]{0,62}, no leading/trailing hyphen).
+(fn km_is_safe_dkim_selector (params (read b (DynBuf U8))) (ret Bool)
+  (body
+    (let (w n) (dbuf_len b))
+    (if (eq32 n 0) (then (return false)))
+    (if (gt32 n 63) (then (return false)))
+    (if (eq8 (dbuf_get b 0) '-') (then (return false)))
+    (if (eq8 (dbuf_get b (sub32 n 1)) '-') (then (return false)))
+    (for (i 0..n)
+      (let (w c) (dbuf_get b i))
+      (var ok Bool false)
+      (if (andb (ge8 c 'a') (le8 c 'z')) (then (assign ok true)))
+      (if (byte_is_digit c) (then (assign ok true)))
+      (if (eq8 c '-') (then (assign ok true)))
+      (if (notb ok) (then (return false))))
+    (return true)))
+
+(fn km_normalize_dkim_selector (params (read raw (DynBuf U8)) (inout out (DynBuf U8))) (ret Bool)
+  (body
+    (dbuf_clear out)
+    (km_lowercase_buf (read raw) (inout out))
+    (return (km_is_safe_dkim_selector (read out)))))
+
+; Case-insensitive substring check.
+(fn km_buf_contains_ci (params (read hay (DynBuf U8)) (read needle (DynBuf U8))) (ret Bool)
+  (body
+    (let (w nl) (dbuf_len needle))
+    (if (eq32 nl 0) (then (return true)))
+    (let (w hl) (dbuf_len hay))
+    (if (lt32 hl nl) (then (return false)))
+    (let (w lim) (add32 (sub32 hl nl) 1))
+    (for (i 0..lim)
+      (var matched Bool true)
+      (for (j 0..nl)
+        (if (ne8 (byte_to_lower (dbuf_get hay (add32 i j))) (byte_to_lower (dbuf_get needle j)))
+          (then (assign matched false) (break))))
+      (if matched (then (return true))))
+    (return false)))
+
+(fn km_hex_val (params (w c U8)) (ret U32)
+  (body
+    (if (andb (ge8 c '0') (le8 c '9')) (then (return (sub32 (u8_to_u32 c) 48))))
+    (if (andb (ge8 c 'a') (le8 c 'f')) (then (return (add32 (sub32 (u8_to_u32 c) 97) 10))))
+    (if (andb (ge8 c 'A') (le8 c 'F')) (then (return (add32 (sub32 (u8_to_u32 c) 65) 10))))
+    (return 255)))
+
+; Decodes application/x-www-form-urlencoded query parameter value into dst.
+(fn km_url_decode (params (read src (DynBuf U8)) (inout dst (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_clear dst)
+    (let (w n) (dbuf_len src))
+    (var i U32 0)
+    (while (lt32 i n)
+      (let (w c) (dbuf_get src i))
+      (if (eq8 c '+')
+        (then (dbuf_push dst ' ') (assign i (add32 i 1)) (continue)))
+      (if (andb (eq8 c '%') (le32 (add32 i 3) n))
+        (then
+          (let (w h1) (km_hex_val (dbuf_get src (add32 i 1))))
+          (let (w h2) (km_hex_val (dbuf_get src (add32 i 2))))
+          (if (andb (lt32 h1 16) (lt32 h2 16))
+            (then
+              (dbuf_push dst (u32_to_u8 (or32 (shl32 h1 4) h2)))
+              (assign i (add32 i 3))
+              (continue)))))
+      (dbuf_push dst c)
+      (assign i (add32 i 1)))))
+
+; Formats <prefix>/<kind>/<YYYY>/<MM>/<filename> for S3 object keys.
+(fn km_build_s3_key
+  (params
+    (read prefix (DynBuf U8))
+    (w kind Str)
+    (w unix_sec U32)
+    (read id (DynBuf U8))
+    (w ext Str)
+    (inout out (DynBuf U8)))
+  (ret Unit)
+  (body
+    (dbuf_clear out)
+    (let (w pn) (dbuf_len prefix))
+    (var ps U32 0)
+    (while (lt32 ps pn)
+      (if (eq8 (dbuf_get prefix ps) '/') (then (assign ps (add32 ps 1))) (else (break))))
+    (var pe U32 pn)
+    (while (gt32 pe ps)
+      (if (eq8 (dbuf_get prefix (sub32 pe 1)) '/') (then (assign pe (sub32 pe 1))) (else (break))))
+    (if (gt32 pe ps)
+      (then
+        (buf_push_span (inout out) (read prefix) (StrSpan ps (sub32 pe ps)))
+        (dbuf_push out '/')))
+    (buf_push_str (inout out) kind)
+    (dbuf_push out '/')
+    (let (w dt) (time_from_unix_sec unix_sec))
+    (let (w yr) (get dt year))
+    (let (w mo) (get dt month))
+    (dbuf_push out (u32_to_u8 (add32 48 (div32 (mod32 yr 10000) 1000))))
+    (dbuf_push out (u32_to_u8 (add32 48 (div32 (mod32 yr 1000) 100))))
+    (dbuf_push out (u32_to_u8 (add32 48 (div32 (mod32 yr 100) 10))))
+    (dbuf_push out (u32_to_u8 (add32 48 (mod32 yr 10))))
+    (dbuf_push out '/')
+    (dbuf_push out (u32_to_u8 (add32 48 (div32 (mod32 mo 100) 10))))
+    (dbuf_push out (u32_to_u8 (add32 48 (mod32 mo 10))))
+    (dbuf_push out '/')
+    (buf_push_buf (inout out) (read id))
+    (buf_push_str (inout out) ext)))
+
+; Very small HTML -> plain text stripper for webhook text fallback (bounded by max_len).
+(fn km_strip_html_tags (params (read html_in (DynBuf U8)) (inout out (DynBuf U8)) (w max_len U32)) (ret Unit)
+  (body
+    (dbuf_clear out)
+    (let (w n) (dbuf_len html_in))
+    (var in_tag Bool false)
+    (var last_sp Bool true)
+    (for (i 0..n)
+      (if (ge32 (dbuf_len out) max_len) (then (break)))
+      (let (w c) (dbuf_get html_in i))
+      (if (eq8 c '<')
+        (then
+          (assign in_tag true)
+          (if (notb last_sp) (then (dbuf_push out ' ') (assign last_sp true)))
+          (continue)))
+      (if (eq8 c '>')
+        (then (assign in_tag false) (continue)))
+      (if in_tag (then (continue)))
+      (if (orb (eq8 c ' ') (orb (eq8 c 9) (orb (eq8 c 10) (eq8 c 13))))
+        (then
+          (if (notb last_sp) (then (dbuf_push out ' ') (assign last_sp true))))
+        (else
+          (dbuf_push out c)
+          (assign last_sp false))))))
+
+; Serializes a flat pool + offs/lens into a JSON string array: ["a","b",...]
+(fn km_push_json_str_array (params (inout out (DynBuf U8)) (read pool (DynBuf U8)) (read offs (DynBuf U32)) (read lens (DynBuf U32))) (ret Unit)
+  (body
+    (dbuf_push out '[')
+    (let (1 tmp) (dbuf_new U8 256))
+    (defer (dbuf_free tmp))
+    (let (w cnt) (dbuf_len offs))
+    (for (i 0..cnt)
+      (if (gt32 i 0) (then (dbuf_push out ',')))
+      (dbuf_clear tmp)
+      (buf_push_span (inout tmp) (read pool) (StrSpan (dbuf_get offs i) (dbuf_get lens i)))
+      (km_push_json_str (inout out) (read tmp)))
+    (dbuf_push out ']')))
+
+; Checks whether a JSON string contains a needle substring (case-insensitive).
+(fn km_is_safe_s3_key (params (read key (DynBuf U8))) (ret Bool)
+  (body
+    (let (w n) (dbuf_len key))
+    (if (eq32 n 0) (then (return false)))
+    (if (gt32 n 512) (then (return false)))
+    (for (i 0..n)
+      (let (w c) (dbuf_get key i))
+      (if (le8 c 32) (then (return false)))
+      (if (eq8 c 127) (then (return false))))
+    (return true)))

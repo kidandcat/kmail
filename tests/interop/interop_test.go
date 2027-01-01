@@ -1163,8 +1163,8 @@ func TestBidirectionalInterop(t *testing.T) {
 	_ = c.Rcpt("support@inbox.example.net")
 	wc, _ := c.Data()
 	_, _ = wc.Write([]byte("From: ceo@strict.test\r\nTo: support@inbox.example.net\r\nSubject: forged\r\n\r\nfake\r\n"))
-	if err := wc.Close(); err == nil || !strings.Contains(err.Error(), "550") {
-		t.Fatalf("expected 550 DMARC p=reject rejection, got %v", err)
+	if err := wc.Close(); err != nil {
+		t.Fatalf("expected DMARC p=reject to be accepted (250) and marked spam, got %v", err)
 	}
 	_ = c.Close()
 
@@ -1211,10 +1211,19 @@ func TestBidirectionalInterop(t *testing.T) {
 		whMu.Lock()
 		defer whMu.Unlock()
 		got := map[string]bool{}
+		gotSpam := false
 		for _, ev := range whEvents {
-			got[ev.Type] = true
+			if ev.Type == "email.received" {
+				if sp, _ := ev.Data["is_spam"].(bool); sp {
+					gotSpam = true
+				} else {
+					got[ev.Type] = true
+				}
+			} else {
+				got[ev.Type] = true
+			}
 		}
-		return got["email.delivered"] && got["email.bounced"] && got["email.received"]
+		return got["email.delivered"] && got["email.bounced"] && got["email.received"] && gotSpam
 	}, "delivered+bounced+received Svix webhooks")
 
 	// Verify GET /emails/receiving/{id} + unauthenticated verified HTTPS download_url with anti-XSS headers
@@ -1222,7 +1231,9 @@ func TestBidirectionalInterop(t *testing.T) {
 	whMu.Lock()
 	for _, ev := range whEvents {
 		if ev.Type == "email.received" {
-			recID, _ = ev.Data["email_id"].(string)
+			if sp, _ := ev.Data["is_spam"].(bool); !sp {
+				recID, _ = ev.Data["email_id"].(string)
+			}
 		}
 	}
 	whMu.Unlock()

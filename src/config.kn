@@ -1,4 +1,5 @@
-; Configuration, CLI flags, environment variables, and TLS certificate hot-reload state.
+; Configuration loader: environment variables overridden by CLI flags.
+; Defaults bind the HTTP API to 127.0.0.1:8025 and SMTP to 0.0.0.0:25.
 
 (import "std/result.kn")
 (import "std/str.kn")
@@ -37,11 +38,20 @@
   (server_ipv4 (DynBuf U8))
   (dnsbl_zone (DynBuf U8))
   (backup_max_age_sec U32)
+  (store_s3_endpoint (DynBuf U8))
+  (store_s3_bucket (DynBuf U8))
+  (store_s3_region (DynBuf U8))
+  (store_s3_prefix (DynBuf U8))
+  (store_s3_access_key (DynBuf U8))
+  (store_s3_secret_key (DynBuf U8))
+  (store_s3_sse Bool)
   (cli_bounce_domain (DynBuf U8))
+  (cli_dkim_selector (DynBuf U8))
   (cli_inbound_set Bool)
   (cli_inbound_val Bool)
   (cli_reuse_keys Bool)
   (cli_quarantine_pending Bool)
+  (cli_verify_blobs Bool)
   (cli_key_file (DynBuf U8)))
 
 (fn env_parse_bool_or (params (w name Str) (w def Bool)) (ret Bool)
@@ -75,25 +85,51 @@
         (env_get_or "KM_DNS_SERVER_IP" "")
         (env_get_u32 "KM_DNS_SERVER_PORT" 53)
         (env_get_or "KM_ALERT_WEBHOOK_URL" "")
-        (env_get_u32 "KM_RETENTION_DAYS" 30)
+        ; Kept for CLI compatibility; emails and attachments are NEVER purged.
+        (env_get_u32 "KM_RETENTION_DAYS" 0)
         (env_get_u32 "KM_MAX_MSG_BYTES" 26214400)
         (env_get_u32 "KM_SMTP_TIMEOUT_MS" 30000)
         (env_get_u32 "KM_DELIVERY_INTERVAL_MS" 1000)
         (env_get_or "KM_SERVER_IPV4" "")
         (env_get_or "KM_DNSBL_ZONE" "")
         (env_get_u32 "KM_BACKUP_MAX_AGE_SEC" 2100)
+        (env_get_or "KM_STORE_S3_ENDPOINT" "")
+        (env_get_or "KM_STORE_S3_BUCKET" "")
+        (env_get_or "KM_STORE_S3_REGION" "gra")
+        (env_get_or "KM_STORE_S3_PREFIX" "v1")
+        (env_get_or "KM_STORE_S3_ACCESS_KEY_ID" "")
+        (env_get_or "KM_STORE_S3_SECRET_ACCESS_KEY" "")
+        (env_parse_bool_or "KM_STORE_S3_SSE" true)
         (dbuf_new U8 0)
+        (dbuf_new U8 0)
+        false
         false
         false
         false
         false
         (dbuf_new U8 0)))))
 
+(fn config_has_s3_store (params (read cfg MailConfig)) (ret Bool)
+  (body
+    (if (eq32 (dbuf_len (field cfg store_s3_endpoint)) 0) (then (return false)))
+    (if (eq32 (dbuf_len (field cfg store_s3_bucket)) 0) (then (return false)))
+    (if (eq32 (dbuf_len (field cfg store_s3_access_key)) 0) (then (return false)))
+    (if (eq32 (dbuf_len (field cfg store_s3_secret_key)) 0) (then (return false)))
+    (return true)))
+
 (fn config_free (params (1 c MailConfig)) (ret Unit)
   (body
-    (unpack c (dd hn hb _hp _ht sb _sp _sop tc tk pb _v6 _oe _ed _lw di _dp aw _rd _mb _st _dm siv dz _bm cbd _cis _civ _crk _cqp ckf))
+    (unpack c (dd hn hb _hp _ht sb _sp _sop tc tk pb _v6 _oe _ed _lw di _dp aw _rd _mb _st _dm siv dz _bm s3e s3b s3r s3p s3ak s3sk _s3sse cbd cdk _cis _civ _crk _cqp _cvb ckf))
+    (secure_zero s3sk)
     (dbuf_free ckf)
+    (dbuf_free cdk)
     (dbuf_free cbd)
+    (dbuf_free s3sk)
+    (dbuf_free s3ak)
+    (dbuf_free s3p)
+    (dbuf_free s3r)
+    (dbuf_free s3b)
+    (dbuf_free s3e)
     (dbuf_free dz)
     (dbuf_free siv)
     (dbuf_free aw)
@@ -117,11 +153,6 @@
       ((Ok b) (return b))
       ((Err _) (return (dbuf_new U8 0))))))
 
-(fn config_parse_bool_buf (params (read b (DynBuf U8)) (w def Bool)) (ret Bool)
-  (body
-    (if (eq32 (dbuf_len b) 0) (then (return true)))
-    (return (env_parse_bool (read b) def))))
-
 (fn config_parse_port (params (read val (DynBuf U8)) (inout out_ok (DynBuf Bool))) (ret U32)
   (body
     (match (buf_parse_u32 (read val))
@@ -137,8 +168,6 @@
       ((Err _) (dbuf_set out_ok 0 false) (return 0))
       ((Ok v) (return v)))))
 
-; Parses CLI flags starting at start_idx. Returns true on success.
-; Supports both "--flag value" and boolean flags "--outbound-ipv6[=true|false]".
 (fn config_parse_flags (params (inout cfg MailConfig) (w start_idx U32)) (ret Bool)
   (body
     (let (w argc) (cli_argc))
@@ -171,15 +200,21 @@
       (if (buf_eq_str (read a) "--server-ipv4") (then (assign need_val true)))
       (if (buf_eq_str (read a) "--dnsbl-zone") (then (assign need_val true)))
       (if (buf_eq_str (read a) "--backup-max-age-sec") (then (assign need_val true)))
+      (if (buf_eq_str (read a) "--store-s3-endpoint") (then (assign need_val true)))
+      (if (buf_eq_str (read a) "--store-s3-bucket") (then (assign need_val true)))
+      (if (buf_eq_str (read a) "--store-s3-region") (then (assign need_val true)))
+      (if (buf_eq_str (read a) "--store-s3-prefix") (then (assign need_val true)))
+      (if (buf_eq_str (read a) "--store-s3-access-key") (then (assign need_val true)))
+      (if (buf_eq_str (read a) "--store-s3-secret-key") (then (assign need_val true)))
       (if (buf_eq_str (read a) "--bounce-domain") (then (assign need_val true)))
+      (if (buf_eq_str (read a) "--dkim-selector") (then (assign need_val true)))
       (if (buf_eq_str (read a) "--key-file") (then (assign need_val true)))
       (if need_val
         (then
-          (assign handled true)
-          (if (ge32 (add32 i 1) argc)
-            (then (dbuf_free a) (assign ok false) (break)))
-          (let (1 v) (cli_arg_buf (add32 i 1)))
           (assign i (add32 i 1))
+          (if (ge32 i argc) (then (assign ok false) (dbuf_free a) (break)))
+          (let (1 v) (cli_arg_buf i))
+          (assign handled true)
           (if (buf_eq_str (read a) "--data-dir") (then (config_set_buf (inout (field cfg data_dir)) (read v))))
           (if (buf_eq_str (read a) "--hostname") (then (config_set_buf (inout (field cfg hostname)) (read v))))
           (if (buf_eq_str (read a) "--http-bind") (then (config_set_buf (inout (field cfg http_bind)) (read v))))
@@ -200,7 +235,14 @@
           (if (buf_eq_str (read a) "--server-ipv4") (then (config_set_buf (inout (field cfg server_ipv4)) (read v))))
           (if (buf_eq_str (read a) "--dnsbl-zone") (then (config_set_buf (inout (field cfg dnsbl_zone)) (read v))))
           (if (buf_eq_str (read a) "--backup-max-age-sec") (then (set! cfg backup_max_age_sec (config_parse_u32_flag (read v) (inout ok_b)))))
+          (if (buf_eq_str (read a) "--store-s3-endpoint") (then (config_set_buf (inout (field cfg store_s3_endpoint)) (read v))))
+          (if (buf_eq_str (read a) "--store-s3-bucket") (then (config_set_buf (inout (field cfg store_s3_bucket)) (read v))))
+          (if (buf_eq_str (read a) "--store-s3-region") (then (config_set_buf (inout (field cfg store_s3_region)) (read v))))
+          (if (buf_eq_str (read a) "--store-s3-prefix") (then (config_set_buf (inout (field cfg store_s3_prefix)) (read v))))
+          (if (buf_eq_str (read a) "--store-s3-access-key") (then (config_set_buf (inout (field cfg store_s3_access_key)) (read v))))
+          (if (buf_eq_str (read a) "--store-s3-secret-key") (then (config_set_buf (inout (field cfg store_s3_secret_key)) (read v))))
           (if (buf_eq_str (read a) "--bounce-domain") (then (config_set_buf (inout (field cfg cli_bounce_domain)) (read v))))
+          (if (buf_eq_str (read a) "--dkim-selector") (then (config_set_buf (inout (field cfg cli_dkim_selector)) (read v))))
           (if (buf_eq_str (read a) "--key-file") (then (config_set_buf (inout (field cfg cli_key_file)) (read v))))
           (dbuf_free v)))
       (if (notb handled)
@@ -223,6 +265,14 @@
             (then (set! cfg cli_reuse_keys true) (assign handled true)))
           (if (buf_eq_str (read a) "--quarantine-pending")
             (then (set! cfg cli_quarantine_pending true) (assign handled true)))
+          (if (buf_eq_str (read a) "--verify-blobs")
+            (then (set! cfg cli_verify_blobs true) (assign handled true)))
+          (if (buf_eq_str (read a) "--store-s3-sse")
+            (then (set! cfg store_s3_sse true) (assign handled true)))
+          (if (buf_eq_str (read a) "--store-s3-sse=true")
+            (then (set! cfg store_s3_sse true) (assign handled true)))
+          (if (buf_eq_str (read a) "--store-s3-sse=false")
+            (then (set! cfg store_s3_sse false) (assign handled true)))
           (if (buf_eq_str (read a) "--dkim-ed25519")
             (then (set! cfg dkim_ed25519 true) (assign handled true)))
           (if (buf_eq_str (read a) "--dkim-ed25519=true")

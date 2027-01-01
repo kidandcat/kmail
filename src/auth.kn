@@ -230,3 +230,74 @@
     (defer (dbuf_free got_lo))
     (km_lowercase_buf (read sig_hex) (inout got_lo))
     (return (crypto_ct_eq (read got_lo) (read exp_hex)))))
+
+; ---- HMAC-SHA256 Signed Raw .eml Download URLs (domain-separated) ----------
+
+(fn auth_sign_raw_hex
+  (params
+    (read hkey (DynBuf U8))
+    (read email_id (DynBuf U8))
+    (w expires_sec U32)
+    (inout sig_hex_out (DynBuf U8)))
+  (ret Unit)
+  (body
+    (dbuf_clear sig_hex_out)
+    (let (1 msg) (buf_from_str "raw:"))
+    (defer (dbuf_free msg))
+    (buf_push_buf (inout msg) (read email_id))
+    (dbuf_push msg '.')
+    (buf_push_u32 (inout msg) expires_sec)
+    (let (w dg) (hmac_sha256_buf (read hkey) (read msg)))
+    (let (1 raw) (dbuf_new U8 32))
+    (defer (dbuf_free raw))
+    (sha256_digest_to_bytes dg (inout raw))
+    (crypto_hex_encode (read raw) (inout sig_hex_out))))
+
+(fn auth_build_raw_download_url
+  (params
+    (read public_base_url (DynBuf U8))
+    (read hkey (DynBuf U8))
+    (read email_id (DynBuf U8))
+    (w now_sec U32)
+    (w ttl_sec U32)
+    (inout url_out (DynBuf U8)))
+  (ret Unit)
+  (body
+    (dbuf_clear url_out)
+    (let (w exp) (add32 now_sec ttl_sec))
+    (let (1 sig) (dbuf_new U8 64))
+    (defer (dbuf_free sig))
+    (auth_sign_raw_hex (read hkey) (read email_id) exp (inout sig))
+    (let (w blen) (dbuf_len public_base_url))
+    (var copy_len U32 blen)
+    (if (gt32 copy_len 0)
+      (then
+        (if (eq8 (dbuf_get public_base_url (sub32 copy_len 1)) '/')
+          (then (assign copy_len (sub32 copy_len 1))))))
+    (buf_push_span (inout url_out) (read public_base_url) (StrSpan 0 copy_len))
+    (buf_push_str (inout url_out) "/raw/download/")
+    (buf_push_buf (inout url_out) (read email_id))
+    (buf_push_str (inout url_out) "?expires=")
+    (buf_push_u32 (inout url_out) exp)
+    (buf_push_str (inout url_out) "&sig=")
+    (buf_push_buf (inout url_out) (read sig))))
+
+(fn auth_verify_raw_download_sig
+  (params
+    (read hkey (DynBuf U8))
+    (read email_id (DynBuf U8))
+    (w expires_sec U32)
+    (read sig_hex (DynBuf U8))
+    (w now_sec U32))
+  (ret Bool)
+  (body
+    (if (notb (km_is_safe_id (read email_id))) (then (return false)))
+    (if (lt32 expires_sec now_sec) (then (return false)))
+    (if (ne32 (dbuf_len sig_hex) 64) (then (return false)))
+    (let (1 exp_hex) (dbuf_new U8 64))
+    (defer (dbuf_free exp_hex))
+    (auth_sign_raw_hex (read hkey) (read email_id) expires_sec (inout exp_hex))
+    (let (1 got_lo) (dbuf_new U8 64))
+    (defer (dbuf_free got_lo))
+    (km_lowercase_buf (read sig_hex) (inout got_lo))
+    (return (crypto_ct_eq (read got_lo) (read exp_hex)))))

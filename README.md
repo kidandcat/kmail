@@ -136,8 +136,8 @@ kernite-mail serve [--data-dir PATH] [--hostname FQDN] [--server-ipv4 IPv4] \
   [--dkim-ed25519] [--allow-loopback-webhooks] [--backup-max-age-sec N] \
   [--retention-days N] [--dnsbl-zone ZONE] [--alert-webhook-url URL]
 
-kernite-mail domain add <domain> [--bounce-domain <fqdn>] [--inbound|--no-inbound] [--reuse-keys] [--data-dir PATH]
-kernite-mail domain set <domain> [--bounce-domain <fqdn>] [--inbound|--no-inbound] [--data-dir PATH]
+kernite-mail domain add <domain> [--bounce-domain <fqdn>] [--dkim-selector <sel>] [--inbound|--no-inbound] [--reuse-keys] [--data-dir PATH]
+kernite-mail domain set <domain> [--bounce-domain <fqdn>] [--dkim-selector <sel>] [--inbound|--no-inbound] [--data-dir PATH]
 kernite-mail domain list [--data-dir PATH]
 kernite-mail dns <domain> --server-ipv4 <IPv4> [--hostname FQDN] [--dns-server IP] [--dns-port PORT] [--data-dir PATH]
 
@@ -154,7 +154,19 @@ kernite-mail suppression list|add|remove [email] [--data-dir PATH]
 kernite-mail queue list|stats|quarantine|release <item_id|all> [--data-dir PATH]
 kernite-mail backup <dest_dir> [--data-dir PATH]
 kernite-mail restore <src_dir> [--quarantine-pending] [--data-dir PATH]
+kernite-mail s3-reindex [--verify-blobs] [--data-dir PATH]
 ```
+
+
+## Permanent S3 Archive & Inbound Retention
+
+- Emails (inbound and outbound raw `.eml`, attachments, and self-describing `.meta.json` sidecars) are archived permanently in an S3-compatible bucket configured via `KM_STORE_S3_*` (`deploy/s3-store.env.example`). No retention reaper deletes messages, attachments, or failed webhook bodies.
+- Local disk acts only as a durable fsynced spool: SMTP returns `250` only after fsync + DB commit (`451` on storage failure), and local spool copies are released only after S3 upload + read-back size & SHA-256 verification.
+- Suspect inbound mail (DMARC `p=reject`/`p=quarantine`, SPF fail without DKIM, missing `From`) is accepted, tagged with `X-Kmail-Spam: yes (...)`, and searchable via `GET /emails/receiving?spam=true|false&q=...&from=...&to=...&since=...&until=...`.
+- Raw `.eml` and attachments are served transparently from local spool or S3 via `/emails/receiving/{id}/raw`, `/emails/{id}/raw`, and HMAC-signed `/raw/download/{id}` and `/attachments/download/{att_id}`.
+- Rebuild the entire SQLite archive index from S3 at any time with `kernite-mail s3-reindex [--verify-blobs]` or `POST /admin/s3-reindex`.
+- Unauthenticated `GET /disk-health` reports disk space, spool size, oldest pending S3 upload age, and estimated daily growth (populated by `kernite-mail-backup.py disk-check` / backup runs).
+- Hot admin endpoints (`full_access`): `PATCH /domains/{id}`, `GET/POST/DELETE /api-keys`, `GET/POST/DELETE /webhooks`, and `POST /admin/s3-reindex`.
 
 ## Documentation & Licensing
 

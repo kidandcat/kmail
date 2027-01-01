@@ -629,8 +629,11 @@
         (if (eq32 st_bounce_spf 1) (then (assign n_add (add32 n_add 1))))
         (if (eq32 st_bounce_spf 3) (then (assign n_conflict (add32 n_conflict 1))))))
 
-    ; 7. DKIM RSA-2048 (rsa1._domainkey.<dom>)
-    (let (1 rsa_name) (buf_from_str "rsa1._domainkey.")) (defer (dbuf_free rsa_name))
+    ; 7. DKIM RSA-2048 (<rsa_sel>._domainkey.<dom>)
+    (let (1 rsa_sel) (dbuf_new U8 64)) (defer (dbuf_free rsa_sel))
+    (storage_get_domain_rsa_selector (inout store) (read dom) (inout rsa_sel))
+    (let (1 rsa_name) (buf_clone (read rsa_sel))) (defer (dbuf_free rsa_name))
+    (buf_push_str (inout rsa_name) "._domainkey.")
     (buf_push_buf (inout rsa_name) (read dom))
     (dbuf_clear pool) (dbuf_clear spans) (dbuf_clear msg)
     (let (w dk_rst) (dns_lookup_txt (read res) (read rsa_name) (inout pool) (inout spans)))
@@ -647,10 +650,14 @@
         (if matched_r
           (then
             (assign st_rsa 0)
-            (buf_push_str (inout msg) "matches local rsa1 key"))
+            (buf_push_str (inout msg) "matches local ")
+            (buf_push_buf (inout msg) (read rsa_sel))
+            (buf_push_str (inout msg) " key"))
           (else
             (assign st_rsa 3)
-            (buf_push_str (inout msg) "existing TXT does not match local rsa1 key — WARNING: verify before replacing!"))))
+            (buf_push_str (inout msg) "existing TXT does not match local ")
+            (buf_push_buf (inout msg) (read rsa_sel))
+            (buf_push_str (inout msg) " key — WARNING: verify before replacing!"))))
       ((DnsNxDomain)
         (assign st_rsa 1)
         (buf_push_buf (inout msg) (read rsa_name))
