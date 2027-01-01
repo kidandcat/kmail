@@ -964,3 +964,203 @@ func TestMinervaWebhookScopingAndUtf8Truncation(t *testing.T) {
 		t.Fatalf("expected valid UTF-8 truncated near 20480B, got valid=%v len=%d", utf8.ValidString(ev.Data.Text), len(ev.Data.Text))
 	}
 }
+
+func TestInboundDedupCoalescingAndDistinctContent(t *testing.T) {
+	bin := os.Getenv("KM_BIN")
+	if bin == "" {
+		t.Fatal("KM_BIN is required")
+	}
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	certPath, keyPath, _, caPool := genSelfSignedECDSA(t, "mail.example.com", tmp)
+	httpsClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: caPool, ServerName: "mail.example.com"},
+		},
+	}
+	dnsSrv := startMockDNS(t)
+	dnsSrv.mu.Lock()
+	dnsSrv.a["mail.example.com"] = net.ParseIP("127.0.0.1")
+	dnsSrv.mx["dedup.example.com"] = []string{"mail.example.com"}
+	dnsSrv.mu.Unlock()
+
+	rawSec := make([]byte, 32)
+	_, _ = rand.Read(rawSec)
+	whSecret := "whsec_" + base64.StdEncoding.EncodeToString(rawSec)
+	var whMu sync.Mutex
+	var whEvents [][]byte
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		whMu.Lock()
+		whEvents = append(whEvents, b)
+		whMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer hookSrv.Close()
+
+	httpPort := freeTCPPort(t)
+	smtpPort := freeTCPPort(t)
+	baseURL := fmt.Sprintf("https://127.0.0.1:%d", httpPort)
+	smtpAddr := fmt.Sprintf("127.0.0.1:%d", smtpPort)
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cli %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runCLI("domain", "add", "dedup.example.com", "--bounce-domain", "bounce.dedup.example.com", "--inbound", "--data-dir", dataDir)
+	fullKeyJSON := runCLI("key", "create", "admin", "full_access", "", "600", "--data-dir", dataDir)
+	var keyObj struct {
+		APIKey string `json:"api_key"`
+	}
+	_ = json.Unmarshal([]byte(fullKeyJSON), &keyObj)
+
+	cmd := exec.Command(bin,
+		"serve", "--data-dir", dataDir,
+		"--http-bind", "127.0.0.1", "--http-port", fmt.Sprintf("%d", httpPort),
+		"--smtp-bind", "127.0.0.1", "--smtp-port", fmt.Sprintf("%d", smtpPort),
+		"--smtp-outbound-port", fmt.Sprintf("%d", smtpPort),
+		"--hostname", "mail.example.com", "--server-ipv4", "127.0.0.1",
+		"--public-base-url", baseURL, "--dns-server", "127.0.0.1", "--dns-port", fmt.Sprintf("%d", dnsSrv.port),
+		"--tls-cert", certPath, "--tls-key", keyPath, "--http-tls",
+		"--delivery-interval-ms", "150", "--allow-loopback-webhooks",
+	)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	waitFor(t, 10*time.Second, func() bool {
+		r, err := httpsClient.Get(baseURL + "/health")
+		if err != nil {
+			return false
+		}
+		_ = r.Body.Close()
+		return r.StatusCode == 200
+	}, "dedup server health")
+
+	doAPI := func(method, path, bodyStr string) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if bodyStr != "" {
+			rdr = strings.NewReader(bodyStr)
+		}
+		req, _ := http.NewRequest(method, baseURL+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+keyObj.APIKey)
+		if bodyStr != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := httpsClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s error: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+	st, _ := doAPI("POST", "/webhooks", `{"url":"`+hookSrv.URL+`","secret":"`+whSecret+`","domain":"dedup.example.com","events":"email.received"}`)
+	if st != 200 {
+		t.Fatalf("POST /webhooks failed: %d", st)
+	}
+
+	// 1. Outbound To + Cc on same domain -> 2 saved rows, 1 coalesced webhook with BOTH in received_for and single-space Subject!
+	pl, _ := json.Marshal(map[string]any{
+		"from":    "sender@dedup.example.com",
+		"to":      []string{"a@dedup.example.com"},
+		"cc":      []string{"b@dedup.example.com"},
+		"subject": "[PRUEBA] Aviso UTF-8 (ñ/á/€) y adjunto",
+		"text":    "Mismo mensaje para To y CC.",
+	})
+	st, _ = doAPI("POST", "/emails", string(pl))
+	if st != 200 {
+		t.Fatalf("POST /emails dedup failed: %d", st)
+	}
+	waitFor(t, 12*time.Second, func() bool {
+		whMu.Lock()
+		defer whMu.Unlock()
+		return len(whEvents) >= 1
+	}, "coalesced webhook delivered")
+	time.Sleep(1500 * time.Millisecond)
+
+	_, listB := doAPI("GET", "/emails/receiving?limit=10", "")
+	var lr struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(listB, &lr)
+	if len(lr.Data) != 2 {
+		t.Fatalf("expected 2 saved inbound rows for To+Cc, got %d: %s", len(lr.Data), listB)
+	}
+	whMu.Lock()
+	if len(whEvents) != 1 {
+		whMu.Unlock()
+		t.Fatalf("expected 1 coalesced webhook for To+Cc, got %d", len(whEvents))
+	}
+	var ev1 struct {
+		Data struct {
+			Subject     string   `json:"subject"`
+			ReceivedFor []string `json:"received_for"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(whEvents[0], &ev1)
+	whMu.Unlock()
+	if ev1.Data.Subject != "[PRUEBA] Aviso UTF-8 (ñ/á/€) y adjunto" {
+		t.Fatalf("unexpected decoded Subject (double space?): %q", ev1.Data.Subject)
+	}
+	rfJoined := strings.Join(ev1.Data.ReceivedFor, ",")
+	if !strings.Contains(rfJoined, "a@dedup.example.com") || !strings.Contains(rfJoined, "b@dedup.example.com") {
+		t.Fatalf("expected both recipients in received_for, got %v", ev1.Data.ReceivedFor)
+	}
+
+	// 2. Reused Message-ID with DIFFERENT body content MUST save both AND fire 2 separate webhooks!
+	sendSMTP := func(msgBody string) {
+		c, err := smtp.Dial(smtpAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Hello("ext.sender.test")
+		_ = c.Mail("x@sender.test")
+		_ = c.Rcpt("a@dedup.example.com")
+		wc, _ := c.Data()
+		_, _ = wc.Write([]byte("From: x@sender.test\r\nTo: a@dedup.example.com\r\nMessage-ID: <reused-mid@sender.test>\r\nSubject: reused-mid\r\n\r\n" + msgBody + "\r\n"))
+		if err := wc.Close(); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Quit()
+	}
+	sendSMTP("content version ONE")
+	sendSMTP("content version TWO")
+	waitFor(t, 12*time.Second, func() bool {
+		whMu.Lock()
+		defer whMu.Unlock()
+		return len(whEvents) >= 3
+	}, "distinct reused Message-ID webhooks")
+	_, listB2 := doAPI("GET", "/emails/receiving?limit=10", "")
+	var lr2 struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(listB2, &lr2)
+	if len(lr2.Data) != 4 {
+		t.Fatalf("expected 4 total saved inbound rows, got %d", len(lr2.Data))
+	}
+	whMu.Lock()
+	defer whMu.Unlock()
+	if len(whEvents) != 3 {
+		t.Fatalf("expected exactly 3 total webhooks (1 coalesced + 2 distinct), got %d", len(whEvents))
+	}
+}

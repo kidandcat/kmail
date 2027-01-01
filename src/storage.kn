@@ -100,6 +100,20 @@
       ((Err e) (return (ErrUnit e)))
       ((Ok r) (db_result_free r) (return OkUnit)))))
 
+(fn storage_init_schema_v4 (params (inout db Db)) (ret ResUnit)
+  (body
+    (let (1 v4) (dbuf_new U8 16))
+    (defer (dbuf_free v4))
+    (match (db_kv_get_str (inout db) "meta:schema_v4" (inout v4))
+      ((Err e) (return (ErrUnit e)))
+      ((Ok found4)
+        (if found4 (then (return OkUnit)))))
+    (try _ (storage_exec_ok (inout db) "CREATE TABLE inbound_dedup (dedup_key TEXT PRIMARY KEY, first_email_id TEXT, rcpt_for_json TEXT, created_at INT)"))
+    (try _ (storage_exec_ok (inout db) "CREATE TABLE inbound_dedup_jobs (job_id TEXT PRIMARY KEY, dedup_key TEXT)"))
+    (try _ (storage_exec_ok (inout db) "CREATE INDEX idx_dedup_jobs_key ON inbound_dedup_jobs (dedup_key)"))
+    (try _ (db_kv_put_str (inout db) "meta:schema_v4" "1"))
+    (return OkUnit)))
+
 (fn storage_init_schema_v3 (params (inout db Db)) (ret ResUnit)
   (body
     (let (1 v3) (dbuf_new U8 16))
@@ -107,10 +121,10 @@
     (match (db_kv_get_str (inout db) "meta:schema_v3" (inout v3))
       ((Err e) (return (ErrUnit e)))
       ((Ok found3)
-        (if found3 (then (return OkUnit)))))
+        (if found3 (then (return (storage_init_schema_v4 (inout db)))))))
     (try _ (storage_exec_ok (inout db) "CREATE TABLE webhook_filters (webhook_id TEXT PRIMARY KEY, domain TEXT, events TEXT)"))
     (try _ (db_kv_put_str (inout db) "meta:schema_v3" "1"))
-    (return OkUnit)))
+    (return (storage_init_schema_v4 (inout db)))))
 
 (fn storage_init_schema_v2 (params (inout db Db)) (ret ResUnit)
   (body

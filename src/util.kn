@@ -4,6 +4,7 @@
 (import "std/str.kn")
 (import "std/crypto.kn")
 (import "std/time.kn")
+(import "std/mime.kn")
 
 (fn km_is_safe_id (params (read b (DynBuf U8))) (ret Bool)
   (body
@@ -572,3 +573,97 @@
       (if (le8 c 32) (then (return false)))
       (if (eq8 c 127) (then (return false))))
     (return true)))
+
+; RFC 2047 decoder fixing inter-word linear whitespace discarding per RFC 2047 §6.2
+; (flushes pending whitespace only after the loop, never between adjacent encoded-words).
+(fn km_decode_rfc2047 (params (read raw (DynBuf U8)) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_clear out)
+    (let (w n) (dbuf_len raw))
+    (var i U32 0)
+    (var prev_was_ew Bool false)
+    (var ws_start U32 0)
+    (var ws_len U32 0)
+    (let (1 tmp_in) (dbuf_new U8 128))
+    (defer (dbuf_free tmp_in))
+    (let (1 tmp_dec) (dbuf_new U8 128))
+    (defer (dbuf_free tmp_dec))
+    (let (1 cs_buf) (dbuf_new U8 32))
+    (defer (dbuf_free cs_buf))
+    (while (lt32 i n)
+      (var matched Bool false)
+      (var is_ew_start Bool false)
+      (if (lt32 (add32 i 7) n)
+        (then (if (andb (eq8 (dbuf_get raw i) 61) (eq8 (dbuf_get raw (add32 i 1)) 63)) (then (assign is_ew_start true)))))
+      (if is_ew_start
+        (then
+          (let (w q1) (buf_find_byte (read raw) 63 (add32 i 2)))
+          (if (opt_u32_is_some q1)
+            (then
+              (let (w p1) (opt_u32_unwrap_or q1 0))
+              (var has_q2 Bool false)
+              (if (lt32 (add32 p1 3) n)
+                (then (if (eq8 (dbuf_get raw (add32 p1 2)) 63) (then (assign has_q2 true)))))
+              (if has_q2
+                (then
+                  (let (w enc_ch) (byte_to_upper (dbuf_get raw (add32 p1 1))))
+                  (let (w q_end) (buf_find_str (read raw) "?=" (add32 p1 3)))
+                  (if (andb (opt_u32_is_some q_end) (orb (eq8 enc_ch 66) (eq8 enc_ch 81)))
+                    (then
+                      (let (w pe) (opt_u32_unwrap_or q_end 0))
+                      (let (w cs_off) (add32 i 2))
+                      (let (w cs_len) (sub32 p1 cs_off))
+                      (let (w txt_off) (add32 p1 3))
+                      (let (w txt_len) (sub32 pe txt_off))
+                      (if (le32 (sub32 (add32 pe 2) i) 256)
+                        (then
+                          (dbuf_clear tmp_in)
+                          (buf_push_span (inout tmp_in) (read raw) (StrSpan txt_off txt_len))
+                          (var dok Bool true)
+                          (if (eq8 enc_ch 66)
+                            (then (assign dok (mime_decode_b64_lenient (read tmp_in) (inout tmp_dec))))
+                            (else (mime_decode_qp_core (read tmp_in) 0 txt_len true (inout tmp_dec))))
+                          (if dok
+                            (then
+                              (dbuf_clear cs_buf)
+                              (buf_push_span (inout cs_buf) (read raw) (StrSpan cs_off cs_len))
+                              (let (w cs_semi) (buf_find_byte (read cs_buf) 42 0))
+                              (var use_cslen U32 cs_len)
+                              (if (opt_u32_is_some cs_semi) (then (assign use_cslen (opt_u32_unwrap_or cs_semi 0))))
+                              (let (w is_l1) (orb (mime_eq_ci_span (read cs_buf) 0 use_cslen "iso-8859-1") (mime_eq_ci_span (read cs_buf) 0 use_cslen "latin1")))
+                              (let (w is_w1252) (mime_eq_ci_span (read cs_buf) 0 use_cslen "windows-1252"))
+                              (let (w dn) (dbuf_len tmp_dec))
+                              (for (di 0..dn)
+                                (let (w b) (dbuf_get tmp_dec di))
+                                (if (orb (orb (eq8 b 13) (eq8 b 10)) (eq8 b 0))
+                                  (then (dbuf_push out 32))
+                                  (else
+                                    (if (orb is_l1 is_w1252)
+                                      (then (mime_win1252_to_utf8 b (inout out)))
+                                      (else (dbuf_push out b))))))
+                              (assign ws_len 0)
+                              (assign prev_was_ew true)
+                              (assign i (add32 pe 2))
+                              (assign matched true)))))))))))))
+      (if (notb matched)
+        (then
+          (let (w c) (dbuf_get raw i))
+          (if (orb (eq8 c 32) (eq8 c 9))
+            (then
+              (if prev_was_ew
+                (then
+                  (if (eq32 ws_len 0) (then (assign ws_start i)))
+                  (assign ws_len (add32 ws_len 1)))
+                (else (dbuf_push out c))))
+            (else
+              (if (gt32 ws_len 0)
+                (then
+                  (buf_push_span (inout out) (read raw) (StrSpan ws_start ws_len))
+                  (assign ws_len 0)))
+              (assign prev_was_ew false)
+              (if (orb (orb (eq8 c 13) (eq8 c 10)) (eq8 c 0))
+                (then (dbuf_push out 32))
+                (else (dbuf_push out c)))))
+          (assign i (add32 i 1)))))
+    (if (gt32 ws_len 0)
+      (then (buf_push_span (inout out) (read raw) (StrSpan ws_start ws_len))))))

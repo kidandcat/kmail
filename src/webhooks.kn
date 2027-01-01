@@ -378,7 +378,7 @@
       (assign i (add32 i 1)))
     (return matched)))
 
-(fn wh_enqueue_event_dom (params (inout store MailStore) (w event_type Str) (read event_dom (DynBuf U8)) (read payload_json (DynBuf U8))) (ret Unit)
+(fn wh_enqueue_event_dom_dedup (params (inout store MailStore) (w event_type Str) (read event_dom (DynBuf U8)) (read payload_json (DynBuf U8)) (w delay_sec U32) (read dedup_key (DynBuf U8))) (ret Unit)
   (body
     (let (1 edom_n) (dbuf_new U8 256)) (defer (dbuf_free edom_n))
     (if (gt32 (dbuf_len event_dom) 0)
@@ -429,14 +429,28 @@
                       (buf_push_str (inout sql) ", ")
                       (km_sql_push_quoted_str (inout sql) event_type)
                       (buf_push_str (inout sql) ", 'queued', 0, ")
-                      (buf_push_u32 (inout sql) now)
+                      (buf_push_u32 (inout sql) (add32 now delay_sec))
                       (buf_push_str (inout sql) ", ")
                       (buf_push_u32 (inout sql) now)
                       (dbuf_push sql ')')
-                      (let (w _ex) (storage_exec_buf_ok (inout (field store db)) (read sql)))))))))
+                      (let (w _ex) (storage_exec_buf_ok (inout (field store db)) (read sql)))
+                      (if (gt32 (dbuf_len dedup_key) 0)
+                        (then
+                          (dbuf_clear sql)
+                          (buf_push_str (inout sql) "INSERT INTO inbound_dedup_jobs VALUES (")
+                          (km_sql_push_quoted (inout sql) (read jid))
+                          (buf_push_str (inout sql) ", ")
+                          (km_sql_push_quoted (inout sql) (read dedup_key))
+                          (dbuf_push sql ')')
+                          (let (w _dj) (storage_exec_buf_ok (inout (field store db)) (read sql)))))))))))
           (secure_zero wsec))
         (dbuf_free sql) (dbuf_free sid) (dbuf_free jid) (dbuf_free fev) (dbuf_free fdom) (dbuf_free wsec) (dbuf_free wurl) (dbuf_free wid)
         (db_result_free r)))))
+
+(fn wh_enqueue_event_dom (params (inout store MailStore) (w event_type Str) (read event_dom (DynBuf U8)) (read payload_json (DynBuf U8))) (ret Unit)
+  (body
+    (let (1 empty_dk) (dbuf_new U8 0)) (defer (dbuf_free empty_dk))
+    (wh_enqueue_event_dom_dedup (inout store) event_type (read event_dom) (read payload_json) 0 (read empty_dk))))
 
 (fn wh_enqueue_event (params (inout store MailStore) (w event_type Str) (read payload_json (DynBuf U8))) (ret Unit)
   (body

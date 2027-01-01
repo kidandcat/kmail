@@ -428,5 +428,11 @@
     (if (notb (wh_event_matches (read fev_test) "email.bounced")) (then (return (fail 120))))
     (if (wh_event_matches (read fev_test) "email.delivered") (then (return (fail 121))))
 
+    ; RFC 2047 §6.2 adjacent encoded-words discard inter-word linear whitespace
+    (let (1 ew_in) (buf_from_str "=?UTF-8?B?W1BSVUVCQSBLTUFJTF0gQXZpc28gRTJFIGEgTWluZXJ2YSBjb24gVVRGLTgg?= =?UTF-8?B?KMOxL8OhL+KCrCkgeSBhZGp1bnRv?=")) (defer (dbuf_free ew_in))
+    (let (1 ew_out) (dbuf_new U8 256)) (defer (dbuf_free ew_out))
+    (km_decode_rfc2047 (read ew_in) (inout ew_out))
+    (if (notb (buf_eq_str (read ew_out) "[PRUEBA KMAIL] Aviso E2E a Minerva con UTF-8 (ñ/á/€) y adjunto")) (then (return (fail 123))))
+
     (stdout_writeln_str "km_unit_test_ok")
     (return 0)))
