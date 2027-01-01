@@ -23,6 +23,27 @@
 (import "storage.kn")
 (import "webhooks.kn")
 (import "archive.kn")
+(import "inbound.kn")
+
+(fn deliv_buf_eq_ci (params (read a (DynBuf U8)) (read b (DynBuf U8))) (ret Bool)
+  (body
+    (let (w al) (dbuf_len a))
+    (if (ne32 al (dbuf_len b)) (then (return false)))
+    (for (i 0..al)
+      (if (ne8 (byte_to_lower (dbuf_get a i)) (byte_to_lower (dbuf_get b i)))
+        (then (return false))))
+    (return true)))
+
+(fn deliv_is_self_target (params (read cfg MailConfig) (read target_ip (DynBuf U8)) (read mx_host (DynBuf U8))) (ret Bool)
+  (body
+    (if (ne32 (get cfg smtp_outbound_port) (get cfg smtp_port)) (then (return false)))
+    (if (andb (gt32 (dbuf_len (field cfg server_ipv4)) 0) (buf_eq (read target_ip) (read (field cfg server_ipv4))))
+      (then (return true)))
+    (if (buf_eq_str (read target_ip) "127.0.0.1") (then (return true)))
+    (if (buf_eq_str (read target_ip) "::1") (then (return true)))
+    (if (andb (gt32 (dbuf_len (field cfg hostname)) 0) (deliv_buf_eq_ci (read mx_host) (read (field cfg hostname))))
+      (then (return true)))
+    (return false)))
 
 (fn deliv_base_backoff_sec (params (w attempt U32)) (ret U32)
   (body
@@ -580,7 +601,14 @@
             (_))))
       (for (ai 0.. (dbuf_len ips4))
         (wh_format_ipv4 (dbuf_get ips4 ai) (inout ip_str))
-        (let (w oc) (deliv_try_one_host (read cfg) (read email_id) (read from_dom) (read ip_str) (read mx_host) (read (field cfg hostname)) (read verp) (read rcpt_addr) (read signed_msg) (inout code_b) (inout tls_b) (inout cs_b) (inout last_diag)))
+        (var oc U32 0)
+        (if (deliv_is_self_target (read cfg) (read ip_str) (read mx_host))
+          (then
+            (dbuf_clear tls_b) (dbuf_push tls_b 0)
+            (dbuf_clear cs_b) (dbuf_push cs_b 0)
+            (assign oc (inb_deliver_local (read cfg) (inout store) (read verp) (read from_dom) (read rcpt_addr) (read rcpt_dom) (read signed_msg) (inout code_b) (inout last_diag))))
+          (else
+            (assign oc (deliv_try_one_host (read cfg) (read email_id) (read from_dom) (read ip_str) (read mx_host) (read (field cfg hostname)) (read verp) (read rcpt_addr) (read signed_msg) (inout code_b) (inout tls_b) (inout cs_b) (inout last_diag)))))
         (if (gt32 (dbuf_len code_b) 0) (then (assign last_code (dbuf_get code_b 0))))
         (if (gt32 (dbuf_len tls_b) 0) (then (assign last_tls_code (dbuf_get tls_b 0))))
         (if (gt32 (dbuf_len cs_b) 0) (then (assign last_tls_cs (dbuf_get cs_b 0))))
@@ -595,7 +623,14 @@
               (for (a6 0.. (dbuf_len ips6))
                 (dbuf_clear ip_str)
                 (net_ipv6_format (dbuf_get ips6 a6) (inout ip_str))
-                (let (w oc6) (deliv_try_one_host (read cfg) (read email_id) (read from_dom) (read ip_str) (read mx_host) (read (field cfg hostname)) (read verp) (read rcpt_addr) (read signed_msg) (inout code_b) (inout tls_b) (inout cs_b) (inout last_diag)))
+                (var oc6 U32 0)
+                (if (deliv_is_self_target (read cfg) (read ip_str) (read mx_host))
+                  (then
+                    (dbuf_clear tls_b) (dbuf_push tls_b 0)
+                    (dbuf_clear cs_b) (dbuf_push cs_b 0)
+                    (assign oc6 (inb_deliver_local (read cfg) (inout store) (read verp) (read from_dom) (read rcpt_addr) (read rcpt_dom) (read signed_msg) (inout code_b) (inout last_diag))))
+                  (else
+                    (assign oc6 (deliv_try_one_host (read cfg) (read email_id) (read from_dom) (read ip_str) (read mx_host) (read (field cfg hostname)) (read verp) (read rcpt_addr) (read signed_msg) (inout code_b) (inout tls_b) (inout cs_b) (inout last_diag)))))
                 (if (gt32 (dbuf_len code_b) 0) (then (assign last_code (dbuf_get code_b 0))))
                 (if (gt32 (dbuf_len tls_b) 0) (then (assign last_tls_code (dbuf_get tls_b 0))))
                 (if (gt32 (dbuf_len cs_b) 0) (then (assign last_tls_cs (dbuf_get cs_b 0))))

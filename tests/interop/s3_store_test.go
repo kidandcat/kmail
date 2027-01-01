@@ -541,3 +541,164 @@ func TestPermanentRetentionS3StoreReindexAndSelector(t *testing.T) {
 		t.Fatalf("POST /admin/s3-reindex failed: %d %s", st, postReOut)
 	}
 }
+
+func TestSelfDeliveryLoopback(t *testing.T) {
+	bin := os.Getenv("KM_BIN")
+	if bin == "" {
+		t.Fatal("KM_BIN is required")
+	}
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	certPath, keyPath, _, caPool := genSelfSignedECDSA(t, "mail.example.com", tmp)
+	httpsClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: caPool, ServerName: "mail.example.com"},
+		},
+	}
+	dnsSrv := startMockDNS(t)
+	dnsSrv.mu.Lock()
+	dnsSrv.a["mail.example.com"] = net.ParseIP("127.0.0.1")
+	dnsSrv.mx["self.example.com"] = []string{"mail.example.com"}
+	dnsSrv.mu.Unlock()
+
+	httpPort := freeTCPPort(t)
+	smtpPort := freeTCPPort(t)
+	baseURL := fmt.Sprintf("https://127.0.0.1:%d", httpPort)
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cli %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runCLI("domain", "add", "self.example.com", "--bounce-domain", "bounce.self.example.com", "--inbound", "--data-dir", dataDir)
+	runCLI("domain", "add", "noin.example.com", "--bounce-domain", "bounce.noin.example.com", "--no-inbound", "--data-dir", dataDir)
+	fullKeyJSON := runCLI("key", "create", "admin", "full_access", "", "600", "--data-dir", dataDir)
+	var keyObj struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal([]byte(fullKeyJSON), &keyObj); err != nil {
+		t.Fatal(err)
+	}
+	// Crucial: --smtp-outbound-port equals --smtp-port so TCP self-dial would deadlock.
+	cmd := exec.Command(bin,
+		"serve",
+		"--data-dir", dataDir,
+		"--http-bind", "127.0.0.1",
+		"--http-port", fmt.Sprintf("%d", httpPort),
+		"--smtp-bind", "127.0.0.1",
+		"--smtp-port", fmt.Sprintf("%d", smtpPort),
+		"--smtp-outbound-port", fmt.Sprintf("%d", smtpPort),
+		"--hostname", "mail.example.com",
+		"--server-ipv4", "127.0.0.1",
+		"--public-base-url", baseURL,
+		"--dns-server", "127.0.0.1",
+		"--dns-port", fmt.Sprintf("%d", dnsSrv.port),
+		"--tls-cert", certPath,
+		"--tls-key", keyPath,
+		"--http-tls",
+		"--delivery-interval-ms", "150",
+	)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	waitFor(t, 10*time.Second, func() bool {
+		r, err := httpsClient.Get(baseURL + "/health")
+		if err != nil {
+			return false
+		}
+		_ = r.Body.Close()
+		return r.StatusCode == 200
+	}, "self-delivery server health")
+
+	doAPI := func(method, path, bodyStr string) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if bodyStr != "" {
+			rdr = strings.NewReader(bodyStr)
+		}
+		req, _ := http.NewRequest(method, baseURL+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+keyObj.APIKey)
+		if bodyStr != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := httpsClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s error: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+
+	att := []byte("%PDF-1.4\nself-delivery-ok\n%%EOF\n")
+	payload, _ := json.Marshal(map[string]any{
+		"from":    "sender@self.example.com",
+		"to":      []string{"inbox@self.example.com"},
+		"subject": "self-delivery-loopback-test",
+		"text":    "Delivered locally without TCP deadlock",
+		"attachments": []map[string]string{{
+			"filename":     "local.pdf",
+			"content":      base64.StdEncoding.EncodeToString(att),
+			"content_type": "application/pdf",
+		}},
+	})
+	st, body := doAPI("POST", "/emails", string(payload))
+	if st != 200 {
+		t.Fatalf("POST /emails failed: %d %s", st, body)
+	}
+	var sent struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(body, &sent)
+
+	waitFor(t, 10*time.Second, func() bool {
+		s1, b1 := doAPI("GET", "/emails/"+sent.ID, "")
+		s2, b2 := doAPI("GET", "/emails/receiving?q=self-delivery-loopback-test", "")
+		return s1 == 200 && strings.Contains(string(b1), `"last_event":"delivered"`) &&
+			s2 == 200 && strings.Contains(string(b2), "self-delivery-loopback-test")
+	}, "self-delivery completed without deadlock")
+
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_, lb := doAPI("GET", "/emails/receiving?q=self-delivery-loopback-test", "")
+	_ = json.Unmarshal(lb, &list)
+	if len(list.Data) != 1 {
+		t.Fatalf("expected 1 local inbound message, got: %s", lb)
+	}
+	_, detail := doAPI("GET", "/emails/receiving/"+list.Data[0].ID, "")
+	if !strings.Contains(string(detail), "local.pdf") || !strings.Contains(string(detail), `"spf":"pass"`) {
+		t.Fatalf("unexpected local inbound detail: %s", detail)
+	}
+	// Ensure outbound to inbound-disabled local domain bounces instead of deadlocking
+	dnsSrv.mu.Lock()
+	dnsSrv.mx["noin.example.com"] = []string{"mail.example.com"}
+	dnsSrv.mu.Unlock()
+	st, body = doAPI("POST", "/emails", `{"from":"sender@self.example.com","to":["x@noin.example.com"],"subject":"noin-bounce","text":"hi"}`)
+	if st != 200 {
+		t.Fatalf("POST /emails noin failed: %d %s", st, body)
+	}
+	var sent2 struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(body, &sent2)
+	waitFor(t, 10*time.Second, func() bool {
+		_, b := doAPI("GET", "/emails/"+sent2.ID, "")
+		return strings.Contains(string(b), `"last_event":"bounced"`)
+	}, "no-inbound local domain bounced")
+}
