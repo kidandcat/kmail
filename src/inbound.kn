@@ -805,6 +805,11 @@
     (while (lt32 cmds 100)
       (assign cmds (add32 cmds 1))
       (dbuf_clear verb) (dbuf_clear arg)
+      (let (w full_t) (get cfg smtp_timeout_ms))
+      (var cmd_t U32 full_t)
+      (if (andb (notb got_mail) (gt32 cmd_t 2500))
+        (then (assign cmd_t 2500)))
+      (let (w _st) (smtp_conn_set_timeout_ms (inout conn) cmd_t full_t))
       (match (smtp_server_read_cmd (inout conn) (inout verb) (inout arg))
         ((ErrUnit e)
           (if (err_code_eq e ErrSyntax)
@@ -957,6 +962,10 @@
     (dbuf_free dom) (dbuf_free addr) (dbuf_free arg) (dbuf_free verb)
     (if do_starttls
       (then
+        (let (w full_hs) (get cfg smtp_timeout_ms))
+        (var hs_t U32 full_hs)
+        (if (gt32 hs_t 5000) (then (assign hs_t 5000)))
+        (let (w _hst) (smtp_conn_set_timeout_ms (inout conn) hs_t full_hs))
         (match (smtp_server_upgrade_tls conn (read tls_cfg))
           ((Err _))
           ((Ok tls_conn)

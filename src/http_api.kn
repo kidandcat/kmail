@@ -1086,7 +1086,7 @@
   (ret Unit)
   (body
     (let (1 conn) (http_conn_from_socket hsock))
-    (let (w _to) (tcp_set_io_timeouts_ms (inout (field conn sock)) 15000 15000))
+    (let (w _to) (tcp_set_io_timeouts_ms (inout (field conn sock)) 4000 10000))
     (let (w max_req) (add32 (get cfg max_msg_bytes) 1048576))
     (match (http_conn_read_request (inout conn) max_req)
       ((Err _) (http_conn_close conn) (return))
@@ -1106,7 +1106,7 @@
     (1 hsock Socket))
   (ret Unit)
   (body
-    (let (w _to) (tcp_set_io_timeouts_ms (inout hsock) 15000 15000))
+    (let (w _to) (tcp_set_io_timeouts_ms (inout hsock) 4000 10000))
     (let (w max_req) (add32 (get cfg max_msg_bytes) 1048576))
     (match (tls_server_upgrade hsock (read tls_cfg))
       ((Err _))
@@ -1118,6 +1118,7 @@
             (let (w _s) (https_send_response (inout tconn) (read resp)))
             (http_resp_free resp)
             (http_req_free req)))
+        (let (w _cn) (tls_send_close_notify (inout tconn)))
         (tls_close tconn)))))
 
 (fn api_check_idempotency
