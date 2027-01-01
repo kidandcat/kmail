@@ -100,6 +100,18 @@
       ((Err e) (return (ErrUnit e)))
       ((Ok r) (db_result_free r) (return OkUnit)))))
 
+(fn storage_init_schema_v3 (params (inout db Db)) (ret ResUnit)
+  (body
+    (let (1 v3) (dbuf_new U8 16))
+    (defer (dbuf_free v3))
+    (match (db_kv_get_str (inout db) "meta:schema_v3" (inout v3))
+      ((Err e) (return (ErrUnit e)))
+      ((Ok found3)
+        (if found3 (then (return OkUnit)))))
+    (try _ (storage_exec_ok (inout db) "CREATE TABLE webhook_filters (webhook_id TEXT PRIMARY KEY, domain TEXT, events TEXT)"))
+    (try _ (db_kv_put_str (inout db) "meta:schema_v3" "1"))
+    (return OkUnit)))
+
 (fn storage_init_schema_v2 (params (inout db Db)) (ret ResUnit)
   (body
     (let (1 v2) (dbuf_new U8 16))
@@ -107,7 +119,7 @@
     (match (db_kv_get_str (inout db) "meta:schema_v2" (inout v2))
       ((Err e) (return (ErrUnit e)))
       ((Ok found2)
-        (if found2 (then (return OkUnit)))))
+        (if found2 (then (return (storage_init_schema_v3 (inout db)))))))
     (try _ (storage_exec_ok (inout db) "CREATE TABLE inbound_archive (id TEXT PRIMARY KEY, mail_from TEXT, from_addr TEXT, rcpt_to TEXT, to_json TEXT, cc_json TEXT, reply_to_json TEXT, subject TEXT, message_id TEXT, created_at INT, raw_size INT, raw_sha256 TEXT, s3_key TEXT, storage_state TEXT, s3_attempt INT, s3_next_try_sec INT, s3_last_error TEXT, spf TEXT, dkim TEXT, dmarc TEXT, is_spam INT, spam_reason TEXT)"))
     (try _ (storage_exec_ok (inout db) "CREATE TABLE att_archive (att_id TEXT PRIMARY KEY, email_id TEXT, filename TEXT, content_type TEXT, content_id TEXT, content_disp TEXT, size_bytes INT, sha256 TEXT, s3_key TEXT, storage_state TEXT, created_at INT)"))
     (try _ (storage_exec_ok (inout db) "CREATE TABLE outbound_archive (id TEXT PRIMARY KEY, from_addr TEXT, from_domain TEXT, to_json TEXT, cc_json TEXT, subject TEXT, status TEXT, last_event TEXT, created_at INT, scheduled_at INT, raw_size INT, raw_sha256 TEXT, s3_key TEXT, storage_state TEXT, s3_attempt INT, s3_next_try_sec INT, s3_last_error TEXT)"))
@@ -117,7 +129,7 @@
     (try _ (storage_exec_ok (inout db) "CREATE INDEX idx_out_arch_created ON outbound_archive (created_at)"))
     (try _ (storage_exec_ok (inout db) "CREATE INDEX idx_out_arch_state ON outbound_archive (storage_state)"))
     (try _ (db_kv_put_str (inout db) "meta:schema_v2" "1"))
-    (return OkUnit)))
+    (return (storage_init_schema_v3 (inout db)))))
 
 (fn storage_init_schema (params (inout db Db)) (ret ResUnit)
   (body

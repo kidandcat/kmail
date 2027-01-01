@@ -2,6 +2,7 @@ package interop
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -21,12 +22,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type mockS3 struct {
@@ -701,4 +704,263 @@ func TestSelfDeliveryLoopback(t *testing.T) {
 		_, b := doAPI("GET", "/emails/"+sent2.ID, "")
 		return strings.Contains(string(b), `"last_event":"bounced"`)
 	}, "no-inbound local domain bounced")
+}
+
+func TestMinervaWebhookScopingAndUtf8Truncation(t *testing.T) {
+	bin := os.Getenv("KM_BIN")
+	if bin == "" {
+		t.Fatal("KM_BIN is required")
+	}
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	certPath, keyPath, _, caPool := genSelfSignedECDSA(t, "mail.example.com", tmp)
+	httpsClient := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: caPool, ServerName: "mail.example.com"},
+		},
+	}
+	dnsSrv := startMockDNS(t)
+	dnsSrv.mu.Lock()
+	dnsSrv.a["mail.example.com"] = net.ParseIP("127.0.0.1")
+	dnsSrv.mx["scoped.example.com"] = []string{"mail.example.com"}
+	dnsSrv.mx["sub.scoped.example.com"] = []string{"mail.example.com"}
+	dnsSrv.mx["other.example.com"] = []string{"mail.example.com"}
+	dnsSrv.mu.Unlock()
+
+	rawSec := make([]byte, 32)
+	if _, err := rand.Read(rawSec); err != nil {
+		t.Fatal(err)
+	}
+	whSecret := "whsec_" + base64.StdEncoding.EncodeToString(rawSec)
+	var whMu sync.Mutex
+	var whEvents [][]byte
+	var whSigOK []bool
+	hookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		sid := r.Header.Get("svix-id")
+		sts := r.Header.Get("svix-timestamp")
+		ssig := r.Header.Get("svix-signature")
+		mac := hmac.New(sha256.New, rawSec)
+		mac.Write([]byte(sid + "." + sts + "."))
+		mac.Write(b)
+		exp := "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		ok := sid != "" && sts != "" && hmac.Equal([]byte(ssig), []byte(exp))
+		tsInt, err := strconv.ParseInt(sts, 10, 64)
+		if err != nil || tsInt <= 0 {
+			ok = false
+		}
+		whMu.Lock()
+		whEvents = append(whEvents, b)
+		whSigOK = append(whSigOK, ok)
+		whMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer hookSrv.Close()
+
+	httpPort := freeTCPPort(t)
+	smtpPort := freeTCPPort(t)
+	baseURL := fmt.Sprintf("https://127.0.0.1:%d", httpPort)
+
+	runCLI := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cli %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runCLI("domain", "add", "scoped.example.com", "--bounce-domain", "bounce.scoped.example.com", "--inbound", "--data-dir", dataDir)
+	runCLI("domain", "add", "sub.scoped.example.com", "--bounce-domain", "bounce.sub.scoped.example.com", "--inbound", "--data-dir", dataDir)
+	runCLI("domain", "add", "other.example.com", "--bounce-domain", "bounce.other.example.com", "--inbound", "--data-dir", dataDir)
+	fullKeyJSON := runCLI("key", "create", "admin", "full_access", "", "600", "--data-dir", dataDir)
+	var keyObj struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal([]byte(fullKeyJSON), &keyObj); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin,
+		"serve",
+		"--data-dir", dataDir,
+		"--http-bind", "127.0.0.1",
+		"--http-port", fmt.Sprintf("%d", httpPort),
+		"--smtp-bind", "127.0.0.1",
+		"--smtp-port", fmt.Sprintf("%d", smtpPort),
+		"--smtp-outbound-port", fmt.Sprintf("%d", smtpPort),
+		"--hostname", "mail.example.com",
+		"--server-ipv4", "127.0.0.1",
+		"--public-base-url", baseURL,
+		"--dns-server", "127.0.0.1",
+		"--dns-port", fmt.Sprintf("%d", dnsSrv.port),
+		"--tls-cert", certPath,
+		"--tls-key", keyPath,
+		"--http-tls",
+		"--delivery-interval-ms", "150",
+		"--allow-loopback-webhooks",
+	)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	waitFor(t, 10*time.Second, func() bool {
+		r, err := httpsClient.Get(baseURL + "/health")
+		if err != nil {
+			return false
+		}
+		_ = r.Body.Close()
+		return r.StatusCode == 200
+	}, "scoped webhook server health")
+
+	doAPI := func(method, path, bodyStr string) (int, []byte) {
+		t.Helper()
+		var rdr io.Reader
+		if bodyStr != "" {
+			rdr = strings.NewReader(bodyStr)
+		}
+		req, _ := http.NewRequest(method, baseURL+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+keyObj.APIKey)
+		if bodyStr != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := httpsClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s error: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+
+	// Reject invalid base64 custom secret
+	st, _ := doAPI("POST", "/webhooks", `{"url":"`+hookSrv.URL+`","secret":"whsec_not-valid-base64!!!"}`)
+	if st != 422 {
+		t.Fatalf("expected 422 for bad base64 secret, got %d", st)
+	}
+	// Register webhook scoped to scoped.example.com (incl subdomains) & email.received only
+	st, wb := doAPI("POST", "/webhooks", `{"url":"`+hookSrv.URL+`","secret":"`+whSecret+`","domain":"scoped.example.com","events":["email.received"]}`)
+	if st != 200 || !strings.Contains(string(wb), `"domain":"scoped.example.com"`) {
+		t.Fatalf("POST /webhooks scoped failed: %d %s", st, wb)
+	}
+
+	// Verify scoped.example.com in mock DNS so /inbound-health transitions 503 -> 200
+	pubBytes, err := os.ReadFile(filepath.Join(dataDir, "keys", "scoped.example.com_rsa.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsSrv.mu.Lock()
+	dnsSrv.mx["bounce.scoped.example.com"] = []string{"mail.example.com"}
+	dnsSrv.txt["bounce.scoped.example.com"] = []string{"v=spf1 ip4:127.0.0.1 -all"}
+	edPubBytes, err := os.ReadFile(filepath.Join(dataDir, "keys", "scoped.example.com_ed.pub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dnsSrv.ptr["1.0.0.127.in-addr.arpa"] = "mail.example.com"
+	dnsSrv.txt["rsa1._domainkey.scoped.example.com"] = []string{"v=DKIM1; k=rsa; p=" + strings.TrimSpace(string(pubBytes))}
+	dnsSrv.txt["ed1._domainkey.scoped.example.com"] = []string{"v=DKIM1; k=ed25519; p=" + strings.TrimSpace(string(edPubBytes))}
+	dnsSrv.txt["_dmarc.scoped.example.com"] = []string{"v=DMARC1; p=none"}
+	dnsSrv.mu.Unlock()
+	st, vb := doAPI("POST", "/domains/scoped.example.com/verify", "")
+	if st != 200 || !strings.Contains(string(vb), `"status":"verified"`) {
+		t.Fatalf("verify scoped.example.com failed: %d %s", st, vb)
+	}
+
+	// Health endpoints
+	for _, ep := range []string{"/inbound-health", "/webhook-health"} {
+		r, err := httpsClient.Get(baseURL + ep)
+		if err != nil || r.StatusCode != 200 {
+			t.Fatalf("GET %s failed: %v %v", ep, err, r)
+		}
+		bb, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if !strings.HasPrefix(string(bb), "ok ") {
+			t.Fatalf("unexpected %s body: %q", ep, string(bb))
+		}
+	}
+	// /replica-health returns 503 when missing
+	rr, err := httpsClient.Get(baseURL + "/replica-health")
+	if err != nil || rr.StatusCode != 503 {
+		t.Fatalf("expected 503 for missing replica-health, got %v %v", err, rr)
+	}
+	_ = rr.Body.Close()
+
+	// 1) Unrelated domain should NOT trigger scoped webhook
+	_, _ = doAPI("POST", "/emails", `{"from":"a@other.example.com","to":["b@other.example.com"],"subject":"ignored-other","text":"nope"}`)
+	// 2) Subdomain email with >22 KB UTF-8 text (euros + accents) and attachment MUST trigger webhook with valid UTF-8 <= 20480B
+	bigText := strings.Repeat("Hola ñ á € ", 2100)
+	attBytes := []byte("adjunto-prueba")
+	pl, _ := json.Marshal(map[string]any{
+		"from":    "sender@scoped.example.com",
+		"to":      []string{"in@sub.scoped.example.com"},
+		"cc":      []string{"cc@other.example.com"},
+		"subject": "[TEST] UTF-8 20KB webhook",
+		"text":    bigText,
+		"attachments": []map[string]string{{
+			"filename":     "nota.txt",
+			"content":      base64.StdEncoding.EncodeToString(attBytes),
+			"content_type": "text/plain",
+		}},
+	})
+	st, _ = doAPI("POST", "/emails", string(pl))
+	if st != 200 {
+		t.Fatalf("POST /emails scoped failed: %d", st)
+	}
+
+	waitFor(t, 10*time.Second, func() bool {
+		whMu.Lock()
+		defer whMu.Unlock()
+		return len(whEvents) >= 1
+	}, "scoped webhook received")
+	time.Sleep(500 * time.Millisecond)
+
+	whMu.Lock()
+	defer whMu.Unlock()
+	if len(whEvents) != 1 {
+		t.Fatalf("expected exactly 1 scoped email.received webhook (no other domain or email.delivered), got %d", len(whEvents))
+	}
+	if !whSigOK[0] {
+		t.Fatalf("webhook Svix signature verification failed")
+	}
+	var ev struct {
+		Type string `json:"type"`
+		Data struct {
+			ID          string   `json:"id"`
+			EmailID     string   `json:"email_id"`
+			From        string   `json:"from"`
+			To          []string `json:"to"`
+			CC          []string `json:"cc"`
+			Subject     string   `json:"subject"`
+			CreatedAt   string   `json:"created_at"`
+			IsSpam      *bool    `json:"is_spam"`
+			Text        string   `json:"text"`
+			Attachments []struct {
+				Filename    string `json:"filename"`
+				ContentType string `json:"content_type"`
+			} `json:"attachments"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(whEvents[0], &ev); err != nil {
+		t.Fatalf("invalid webhook JSON: %v", err)
+	}
+	if ev.Type != "email.received" || ev.Data.ID == "" || ev.Data.ID != ev.Data.EmailID || ev.Data.IsSpam == nil {
+		t.Fatalf("missing required fields in webhook payload: %s", whEvents[0])
+	}
+	if len(ev.Data.CC) != 1 || ev.Data.CC[0] != "cc@other.example.com" {
+		t.Fatalf("expected cc field preserved, got %v", ev.Data.CC)
+	}
+	if len(ev.Data.Attachments) != 1 || ev.Data.Attachments[0].Filename != "nota.txt" || ev.Data.Attachments[0].ContentType != "text/plain" {
+		t.Fatalf("unexpected attachments: %+v", ev.Data.Attachments)
+	}
+	if !utf8.ValidString(ev.Data.Text) || len(ev.Data.Text) > 20480 || len(ev.Data.Text) < 20400 {
+		t.Fatalf("expected valid UTF-8 truncated near 20480B, got valid=%v len=%d", utf8.ValidString(ev.Data.Text), len(ev.Data.Text))
+	}
 }

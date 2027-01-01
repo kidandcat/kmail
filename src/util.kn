@@ -116,22 +116,95 @@
     (defer (dbuf_free b))
     (km_sql_push_quoted (inout sql) (read b))))
 
+(fn km_is_utf8_cont (params (w b U8)) (ret Bool)
+  (body
+    (return (andb (ge8 b 0x80) (le8 b 0xBF)))))
+
+; Returns byte length (1..4) of valid UTF-8 codepoint starting at pos, or 0 if invalid.
+(fn km_utf8_valid_seq_len (params (read s (DynBuf U8)) (w pos U32)) (ret U32)
+  (body
+    (let (w n) (dbuf_len s))
+    (if (ge32 pos n) (then (return 0)))
+    (let (w b0) (dbuf_get s pos))
+    (if (lt8 b0 0x80) (then (return 1)))
+    (if (andb (ge8 b0 0xC2) (le8 b0 0xDF))
+      (then
+        (if (ge32 (add32 pos 1) n) (then (return 0)))
+        (if (km_is_utf8_cont (dbuf_get s (add32 pos 1))) (then (return 2)) (else (return 0)))))
+    (if (andb (ge8 b0 0xE0) (le8 b0 0xEF))
+      (then
+        (if (ge32 (add32 pos 2) n) (then (return 0)))
+        (let (w b1) (dbuf_get s (add32 pos 1)))
+        (let (w b2) (dbuf_get s (add32 pos 2)))
+        (if (notb (andb (km_is_utf8_cont b1) (km_is_utf8_cont b2))) (then (return 0)))
+        (if (andb (eq8 b0 0xE0) (lt8 b1 0xA0)) (then (return 0)))
+        (if (andb (eq8 b0 0xED) (ge8 b1 0xA0)) (then (return 0)))
+        (return 3)))
+    (if (andb (ge8 b0 0xF0) (le8 b0 0xF4))
+      (then
+        (if (ge32 (add32 pos 3) n) (then (return 0)))
+        (let (w b1) (dbuf_get s (add32 pos 1)))
+        (let (w b2) (dbuf_get s (add32 pos 2)))
+        (let (w b3) (dbuf_get s (add32 pos 3)))
+        (if (notb (andb (km_is_utf8_cont b1) (andb (km_is_utf8_cont b2) (km_is_utf8_cont b3))))
+          (then (return 0)))
+        (if (andb (eq8 b0 0xF0) (lt8 b1 0x90)) (then (return 0)))
+        (if (andb (eq8 b0 0xF4) (gt8 b1 0x8F)) (then (return 0)))
+        (return 4)))
+    (return 0)))
+
+; Copies UTF-8 bytes into out up to max_bytes without splitting multi-byte codepoints.
+; Replaces any invalid byte with U+FFFD (EF BF BD) if it fits.
+(fn km_utf8_sanitize_trunc (params (read src (DynBuf U8)) (w max_bytes U32) (inout out (DynBuf U8))) (ret Unit)
+  (body
+    (dbuf_clear out)
+    (let (w n) (dbuf_len src))
+    (var i U32 0)
+    (while (lt32 i n)
+      (let (w sl) (km_utf8_valid_seq_len (read src) i))
+      (if (gt32 sl 0)
+        (then
+          (if (gt32 (add32 (dbuf_len out) sl) max_bytes) (then (break)))
+          (for (k 0..sl)
+            (dbuf_push out (dbuf_get src (add32 i k))))
+          (assign i (add32 i sl)))
+        (else
+          (if (gt32 (add32 (dbuf_len out) 3) max_bytes) (then (break)))
+          (dbuf_push out 0xEF)
+          (dbuf_push out 0xBF)
+          (dbuf_push out 0xBD)
+          (assign i (add32 i 1)))))))
+
 (fn km_push_json_str (params (inout out (DynBuf U8)) (read s (DynBuf U8))) (ret Unit)
   (body
     (dbuf_push out 34)
     (let (w n) (dbuf_len s))
-    (for (i 0..n)
+    (var i U32 0)
+    (while (lt32 i n)
       (let (w c) (dbuf_get s i))
-      (if (eq8 c 34) (then (buf_push_str (inout out) "\\\""))
-        (else (if (eq8 c 92) (then (buf_push_str (inout out) "\\\\"))
-            (else (if (eq8 c 10) (then (buf_push_str (inout out) "\\n"))
-                (else (if (eq8 c 13) (then (buf_push_str (inout out) "\\r"))
-                    (else (if (eq8 c 9) (then (buf_push_str (inout out) "\\t"))
-                        (else (if (lt8 c 32)
-                            (then
-                              (buf_push_str (inout out) "\\u00")
-                              (buf_push_hex_u8 (inout out) c))
-                            (else (dbuf_push out c))))))))))))))
+      (if (lt8 c 0x80)
+        (then
+          (if (eq8 c 34) (then (buf_push_str (inout out) "\\\""))
+            (else (if (eq8 c 92) (then (buf_push_str (inout out) "\\\\"))
+                (else (if (eq8 c 10) (then (buf_push_str (inout out) "\\n"))
+                    (else (if (eq8 c 13) (then (buf_push_str (inout out) "\\r"))
+                        (else (if (eq8 c 9) (then (buf_push_str (inout out) "\\t"))
+                            (else (if (lt8 c 32)
+                                (then
+                                  (buf_push_str (inout out) "\\u00")
+                                  (buf_push_hex_u8 (inout out) c))
+                                (else (dbuf_push out c)))))))))))))
+          (assign i (add32 i 1)))
+        (else
+          (let (w sl) (km_utf8_valid_seq_len (read s) i))
+          (if (gt32 sl 0)
+            (then
+              (for (k 0..sl)
+                (dbuf_push out (dbuf_get s (add32 i k))))
+              (assign i (add32 i sl)))
+            (else
+              (dbuf_push out 0xEF) (dbuf_push out 0xBF) (dbuf_push out 0xBD)
+              (assign i (add32 i 1)))))))
     (dbuf_push out 34)))
 
 (fn km_push_json_str_lit (params (inout out (DynBuf U8)) (w s Str)) (ret Unit)

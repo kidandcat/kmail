@@ -219,7 +219,7 @@
     (deliv_load_meta_fields (inout store) (read email_id) (inout fa) (inout su))
     (let (1 wh) (dbuf_new U8 512)) (defer (dbuf_free wh))
     (wh_build_delivered_json (read email_id) (read fa) (read rcpt_addr) (read su) (inout wh))
-    (wh_enqueue_event (inout store) "email.delivered" (read wh))
+    (wh_enqueue_event_dom (inout store) "email.delivered" (read from_dom) (read wh))
     (secure_zero su)
     (let (1 rep_line) (dbuf_new U8 260)) (defer (dbuf_free rep_line))
     (buf_push_str (inout rep_line) "250")
@@ -273,7 +273,7 @@
     (secure_zero su)
     (let (1 wh) (dbuf_new U8 1024)) (defer (dbuf_free wh))
     (wh_build_bounced_json (read email_id) (read fa) (read rcpt_addr) btype bsub (read diag) (inout wh))
-    (wh_enqueue_event (inout store) "email.bounced" (read wh))
+    (wh_enqueue_event_dom (inout store) "email.bounced" (read from_dom) (read wh))
     (log_event_reply "warn" "smtp_bounced" (read email_id) (read from_dom) (read rcpt_dom) status_str smtp_code 0 (read diag))))
 
 (fn deliv_mark_retry
